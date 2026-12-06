@@ -1,4 +1,4 @@
-# Pharus
+![alt text](assets/img/Pharus.svg)
 
 API GraphQL de monitoramento de uptime, escrita em **Rust**. Você cadastra sites e APIs, e o Pharus fica visitando cada um de tempos em tempos, registra o resultado, abre e fecha **incidentes** sozinho e avisa em **tempo real** quando um site cai ou volta.
 
