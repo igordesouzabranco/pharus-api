@@ -7,4 +7,7 @@ edition = "2024"
 async-graphql = "7.2.1"
 async-graphql-axum = "7.2.1"
 axum = "0.8.9"
+reqwest = "0.13.5"
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
