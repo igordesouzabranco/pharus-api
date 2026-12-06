@@ -2,7 +2,9 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use async_graphql::http::GraphiQLSource;
-use async_graphql::{ComplexObject, Context, Object, Result, Schema, SimpleObject, Subscription};
+use async_graphql::{
+    ComplexObject, Context, Error, Object, Result, Schema, SimpleObject, Subscription,
+};
 use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
 use axum::{
     extract::State,
@@ -97,10 +99,6 @@ struct Query;
 
 #[Object]
 impl Query {
-    async fn ola(&self) -> &str {
-        "Pharus no ar!"
-    }
-
     async fn monitores(&self, ctx: &Context<'_>) -> Result<Vec<Monitor>> {
         let pool = ctx.data_unchecked::<SqlitePool>();
         let monitores = sqlx::query_as::<_, Monitor>(
@@ -116,13 +114,21 @@ struct Mutation;
 
 #[Object]
 impl Mutation {
-    async fn criar_monitor(
+        async fn criar_monitor(
         &self,
         ctx: &Context<'_>,
         nome: String,
         url: String,
         intervalo_segundos: i32,
     ) -> Result<Monitor> {
+        if nome.trim().is_empty() {
+            return Err(Error::new("O nome não pode ficar vazio"));
+        }
+        if intervalo_segundos < 5 {
+            return Err(Error::new("O intervalo mínimo é de 5 segundos"));
+        }
+        validar_url(&url)?;
+
         let pool = ctx.data_unchecked::<SqlitePool>();
         let monitor = sqlx::query_as::<_, Monitor>(
             "INSERT INTO monitores (nome, url, intervalo_segundos)
@@ -153,6 +159,7 @@ impl Mutation {
     }
 
     async fn atualizar_url(&self, ctx: &Context<'_>, id: i32, url: String) -> Result<Monitor> {
+        validar_url(&url)?;
         let pool = ctx.data_unchecked::<SqlitePool>();
         let monitor = sqlx::query_as::<_, Monitor>(
             "UPDATE monitores SET url = ? WHERE id = ?
@@ -163,6 +170,27 @@ impl Mutation {
         .fetch_one(pool)
         .await?;
         Ok(monitor)
+    }
+    
+    async fn remover_monitor(&self, ctx: &Context<'_>, id: i32) -> Result<bool> {
+    let pool = ctx.data_unchecked::<SqlitePool>();
+    let mut tx = pool.begin().await?;
+
+    sqlx::query("DELETE FROM checagens WHERE monitor_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM incidentes WHERE monitor_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let resultado = sqlx::query("DELETE FROM monitores WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(resultado.rows_affected() > 0)
     }
 }
 
@@ -272,6 +300,15 @@ async fn verificar_pendentes(pool: &SqlitePool, canal: &Canal) {
                 println!("Erro ao gravar checagem de {}: {}", monitor.nome, e);
             }
         }
+    }
+}
+
+fn validar_url(url: &str) -> Result<()> {
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.scheme() == "http" || u.scheme() == "https" => Ok(()),
+        _ => Err(Error::new(
+            "URL inválida: use um endereço completo começando com http:// ou https://",
+        )),
     }
 }
 
