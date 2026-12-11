@@ -2,6 +2,8 @@
 ![alt text](assets/img/Pharus.svg)
 API GraphQL de monitoramento de uptime, escrita em **Rust** e rodando no **Cloudflare Workers** (wasm). Você cadastra sites e APIs, e o Pharus fica visitando cada um de tempos em tempos, registra o resultado, abre e fecha **incidentes** sozinho e avisa em **tempo real** quando um site cai ou volta.
 
+[![Testar ao vivo](https://shields.io)](https://pharus.pharus-api.workers.dev/graphql)
+
 ## Funcionalidades
 
 - Cadastro, atualização e remoção de **monitores** (nome, URL e intervalo de checagem).
@@ -64,43 +66,6 @@ Notas do desenvolvimento local:
   `POST http://127.0.0.1:8787/cdn-cgi/local/explorer/api/local/scheduled?worker=pharus`
   corpo `{"cron":"* * * * *"}`.
 - Os horários do D1 (`datetime('now')`) são **UTC**, igual ao original.
-
-## Como publicar (deploy)
-
-1. Faça login na Cloudflare:
-
-   ```bash
-   npx wrangler login
-   ```
-
-2. Crie o banco D1 e anote o `database_id` que a Cloudflare devolver:
-
-   ```bash
-   npx wrangler d1 create pharus
-   ```
-
-3. Cole o id real no `wrangler.toml`, no lugar do placeholder:
-
-   ```toml
-   [[d1_databases]]
-   binding = "PHARUS"
-   database_name = "pharus"
-   database_id = "<id real devolvido no passo 2>"
-   ```
-
-4. Crie as tabelas no banco remoto:
-
-   ```bash
-   npx wrangler d1 migrations apply pharus --remote
-   ```
-
-5. Publique (compila o wasm e cria o Durable Object na primeira vez — a migração `[[migrations]]` do `wrangler.toml` é aplicada automaticamente):
-
-   ```bash
-   npx wrangler deploy
-   ```
-
-Depois disso, GraphiQL, API e subscription ficam em `https://pharus.<subdominio>.workers.dev/graphql` e `/ws`. O Cron Trigger passa a rodar sozinho, a cada minuto.
 
 ## Exemplos
 

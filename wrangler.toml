@@ -28,7 +28,8 @@ command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
 [[d1_databases]]
 binding = "PHARUS"
 database_name = "pharus"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "42fb08bc-a550-4b4f-892e-ed4592767284"
+
 
 # Durable Object "Eventos" (Passo 6) — o "rádio" das subscriptions: recebe os
 # eventos de incidente do worker e transmite por WebSocket (graphql-transport-ws).
@@ -45,4 +46,4 @@ bindings = [
 # publicado; no dev local o wrangler aplica sozinho).
 [[migrations]]
 tag = "v1"
-new_classes = ["Eventos"]
+new_sqlite_classes = ["Eventos"]
