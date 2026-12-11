@@ -7,7 +7,7 @@
 /// handler fetch do lib.rs. Todo o JS fala com a MESMA origem (`/graphql` e
 /// `/ws`), então não há problema de CORS.
 ///
-/// Raw string `r##"..."##` porque o conteúdo tem várias aspas duplas; o `##`
+/// Raw string `r##"..."##" o conteúdo tem várias aspas duplas; o `##`
 /// evita que um `"#` acidental (ex.: âncora href="#console") termine a string
 /// cedo.
 pub const PAGINA_HTML: &str = r##"<!DOCTYPE html>
@@ -17,6 +17,24 @@ pub const PAGINA_HTML: &str = r##"<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Pharus API — Monitoramento de Uptime em GraphQL</title>
   <meta name="description" content="API GraphQL de monitoramento de uptime em Rust e Cloudflare Workers: monitores, checagens, incidentes automáticos e avisos em tempo real por WebSocket.">
+  <!-- Open Graph + Twitter Card: o LinkedIn usa estas tags para montar o card
+       de pré-visualização do link (sem elas, ele falha com "não foi possível
+       gerar uma pré-visualização"). A imagem mora no GitHub (repo público),
+       porque og:image exige URL absoluta de PNG/JPG — não aceita SVG. -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Pharus API">
+  <meta property="og:title" content="Pharus API — Monitoramento de Uptime em GraphQL">
+  <meta property="og:description" content="API GraphQL de monitoramento de uptime em Rust e Cloudflare Workers: monitores, checagens, incidentes automáticos e avisos em tempo real por WebSocket.">
+  <meta property="og:url" content="https://pharus.pharus-api.workers.dev/">
+  <meta property="og:image" content="https://raw.githubusercontent.com/igordesouzabranco/pharus-api/master/assets/img/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Pharus API — Monitoramento de Uptime em GraphQL">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Pharus API — Monitoramento de Uptime em GraphQL">
+  <meta name="twitter:description" content="API GraphQL de monitoramento de uptime em Rust e Cloudflare Workers: monitores, checagens, incidentes automáticos e avisos em tempo real por WebSocket.">
+  <meta name="twitter:image" content="https://raw.githubusercontent.com/igordesouzabranco/pharus-api/master/assets/img/og-card.png">
+  <meta name="twitter:image:alt" content="Pharus API — Monitoramento de Uptime em GraphQL">
   <!-- favicon vazio: evita o 404 do GET /favicon.ico que todo navegador pede -->
   <link rel="icon" href="data:,">
   <style>
