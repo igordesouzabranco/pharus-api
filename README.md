@@ -2,7 +2,7 @@
 ![alt text](assets/img/Pharus.svg)
 API GraphQL de monitoramento de uptime, escrita em **Rust** e rodando no **Cloudflare Workers** (wasm). Você cadastra sites e APIs, e o Pharus fica visitando cada um de tempos em tempos, registra o resultado, abre e fecha **incidentes** sozinho e avisa em **tempo real** quando um site cai ou volta.
 
-[![Testar ao vivo](https://shields.io)](https://pharus.pharus-api.workers.dev/graphql)
+[![Testar ao vivo](https://shields.io/badge/Testar_ao_vivo-GraphiQL-F38020?style=for-the-badge&logo=cloudflare&logoColor=white)](https://pharus.pharus-api.workers.dev/graphql)
 
 ## Funcionalidades
 
