@@ -4,8 +4,9 @@
 //! ("rádio") via WebSocket, usando o protocolo graphql-transport-ws à mão
 //! (o async_graphql::http::WebSocket dá trap no wasm — ver AGENTS.md).
 //!
-//! Rotas (igual ao original com axum):
-//!   GET  /graphql -> GraphiQL
+//! Rotas:
+//!   GET  /       -> página inicial (pagina.rs) — NOVO, não tinha no original
+//!   GET  /graphql -> GraphiQL (igual ao original com axum)
 //!   POST /graphql -> executa a query/mutation GraphQL
 //!
 //! Mudança em relação ao original: o SqlitePool do sqlx vira o binding D1 do
@@ -22,6 +23,8 @@ use send_wrapper::SendWrapper;
 use std::cell::RefCell;
 use worker::d1::{D1Database, D1Type};
 use worker::*;
+
+mod pagina;
 
 // ---------------------------------------------------------------------------
 // Conversão de erro: o worker::Error vira mensagem de erro do GraphQL
@@ -549,6 +552,8 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
 // worker::Result (não o Result do async-graphql, que o import acima sombreia)
 async fn fetch(mut req: Request, env: Env, _ctx: worker::Context) -> worker::Result<Response> {
     match (req.method(), req.path().as_str()) {
+        // Página inicial (documentação + console) — a rota que faltava
+        (Method::Get, "/") => Response::from_html(pagina::PAGINA_HTML),
         // GraphiQL — o original servia em GET /graphql (axum: get(graphiql))
         (Method::Get, "/graphql") => {
             let fonte = GraphiQLSource::build()

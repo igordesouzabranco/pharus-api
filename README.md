@@ -57,6 +57,7 @@ npx wrangler dev --port 8787
 
 | Endereço | Para quê |
 |---|---|
+| `http://127.0.0.1:8787/` | Página inicial: documentação do schema, console de requisições e avisos ao vivo |
 | `http://127.0.0.1:8787/graphql` | Playground (GraphiQL) e endpoint da API (POST) |
 | `ws://127.0.0.1:8787/ws` | WebSocket das subscriptions (`graphql-transport-ws`) |
 
@@ -149,7 +150,8 @@ Observações:
 ├── Cargo.toml              worker 0.9 (d1), async-graphql 7.2.1, chrono, url...
 ├── wrangler.toml           bindings: D1 (PHARUS), Durable Object (EVENTOS), cron
 ├── migrations\0001_init.sql  3 tabelas (SQL idêntico ao original)
-└── src\lib.rs              rotas (/graphql, /ws), resolvers, cron, DO "Eventos"
+├── src\lib.rs              rotas (/, /graphql, /ws), resolvers, cron, DO "Eventos"
+└── src\pagina.rs           página inicial (HTML/CSS/JS servido em GET /)
 ```
 
 ## Próximos passos
