@@ -1,0 +1,48 @@
+# Nome do Worker publicado na Cloudflare
+name = "pharus"
+
+# O worker-build gera o JS + wasm em build/ (padrão do template oficial workers-rs)
+main = "build/index.js"
+compatibility_date = "2026-12-09"
+
+# Cron Trigger (Passo 5) — roda a cada 1 minuto (granularidade mínima do Cron
+# Triggers da Cloudflare). Dispara o handler #[event(scheduled)] que verifica
+# monitores pendentes. No dev local, pode ser acionado manualmente via
+# POST /cdn-cgi/local/explorer/api/local/scheduled?worker=pharus
+# ATENÇÃO (wrangler 4.173): a forma correta é DENTRO de [triggers] —
+# `crons` no topo do arquivo gera o aviso "Unexpected fields found in
+# top-level field: crons" e o cron NÃO é agendado (o wrangler só lê
+# config.triggers.crons). [triggers] é uma tabela TOML própria: qualquer
+# chave escrita depois de outro cabeçalho ([build], [[d1_databases]]...)
+# pertence àquela tabela, não à raiz.
+[triggers]
+crons = ["* * * * *"]
+
+# Compila Rust -> wasm antes de subir/rodar. worker-build roda cargo + wasm-bindgen.
+[build]
+command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
+
+# Banco de dados D1 — o nome do binding (PHARUS) é o usado em env.d1("PHARUS").
+# AVISO: database_id é um placeholder. Para publicar, rode `npx wrangler d1 create pharus`
+# e cole aqui o id real que a Cloudflare devolver (instruções no README).
+[[d1_databases]]
+binding = "PHARUS"
+database_name = "pharus"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+# Durable Object "Eventos" (Passo 6) — o "rádio" das subscriptions: recebe os
+# eventos de incidente do worker e transmite por WebSocket (graphql-transport-ws).
+# Instância única acessível via env.durable_object("EVENTOS").get_by_name("global").
+# ATENÇÃO (wrangler 4.173): o formato é UM objeto com lista `bindings`
+# ([durable_objects] + bindings = [...]) — o formato antigo [[durable_objects]]
+# gera erro "should be an object but got [...]".
+[durable_objects]
+bindings = [
+  { name = "EVENTOS", class_name = "Eventos" }
+]
+
+# Migração: cria a classe Eventos (obrigatória na primeira vez que o DO é
+# publicado; no dev local o wrangler aplica sozinho).
+[[migrations]]
+tag = "v1"
+new_classes = ["Eventos"]

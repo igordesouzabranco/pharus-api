@@ -1,2 +1,14 @@
-/target
+target
+build
+node_modules
+AGENTS.md
+### Wrangler ###
+.wrangler/
+.env*
+!.env.example
+.dev.vars*
+!.dev.vars.example
+
+# Banco SQLite do projeto antigo (o dado agora vive no D1; o arquivo ficou
+# aqui só como resquício — o projeto novo não usa)
 pharus.db

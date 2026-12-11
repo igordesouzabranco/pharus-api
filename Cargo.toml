@@ -3,11 +3,23 @@ name = "pharus"
 version = "0.1.0"
 edition = "2024"
 
+# workers-rs exige cdylib (é o que o worker-build empacota para wasm)
+[lib]
+crate-type = ["cdylib"]
+
 [dependencies]
+# worker 0.9 com a feature d1 (banco de dados) — confirmado na docs.rs
+worker = { version = "0.9", features = ["d1"] }
+# 7.2.1 é a versão que compila para wasm32 (a 7.2.0 quebrou — issue #1787)
 async-graphql = "7.2.1"
-async-graphql-axum = "7.2.1"
-axum = "0.8.9"
-reqwest = "0.13.5"
-sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite"] }
-tokio = { version = "1.54.1", features = ["full"] }
-tokio-stream = { version = "0.1.19", features = ["sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Envelopa futuros não-Send (JsFuture do D1) para o bound Send do async-graphql.
+# Seguro no wasm porque é thread única (a lib panica só se houver troca de thread).
+send_wrapper = { version = "0.6", features = ["futures"] }
+# O original usa Utc::now() — no wasm o chrono usa js_sys::Date (confirmado na fonte)
+chrono = "0.4"
+# Validação de URL — o original usava reqwest::Url, que é este mesmo parser
+# (o reqwest re-exporta url::Url); aqui evitamos puxar o reqwest inteiro para o wasm.
+url = "2"
