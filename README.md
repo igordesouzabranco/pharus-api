@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/img/Pharus.svg" alt="Pharus" width="180">
+<img src="assets/img/Pharus.svg" alt="Pharus Logo">
 
 # Pharus
 
