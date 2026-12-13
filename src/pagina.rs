@@ -1,15 +1,3 @@
-//! Página inicial do Pharus (rota GET /) — documentação + console, com a
-//! identidade visual do projeto: laranja do Cloudflare (#F38020, mesma do
-//! badge do README) sobre fundo escuro, com "varredura de farol" no topo
-//! (Pharus vem de Pharos, o farol) e a marca embutida em SVG.
-///
-/// É só HTML/CSS/JS puro, servido como string pelo `Response::from_html` no
-/// handler fetch do lib.rs. Todo o JS fala com a MESMA origem (`/graphql` e
-/// `/ws`), então não há problema de CORS.
-///
-/// Raw string `r##"..."##" o conteúdo tem várias aspas duplas; o `##`
-/// evita que um `"#` acidental (ex.: âncora href="#console") termine a string
-/// cedo.
 pub const PAGINA_HTML: &str = r##"<!DOCTYPE html>
 <html lang="pt-BR">
 <head>

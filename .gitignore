@@ -12,3 +12,7 @@ AGENTS.md
 # Banco SQLite do projeto antigo (o dado agora vive no D1; o arquivo ficou
 # aqui só como resquício — o projeto novo não usa)
 pharus.db
+
+# Binários de build do projeto antigo
+*.exe
+*.pdb
