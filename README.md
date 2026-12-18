@@ -15,6 +15,8 @@ Cadastre sites e APIs, deixe o Pharus visitá-los sozinho, acompanhe o históric
 [![SQLite](https://img.shields.io/badge/D1_SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://developers.cloudflare.com/d1/)
 [![Licença MIT](https://img.shields.io/badge/Licen%C3%A7a-MIT-22c55e?style=for-the-badge)](LICENSE)
 
+[![CI](https://github.com/igordesouzabranco/pharus-api/actions/workflows/ci.yml/badge.svg)](https://github.com/igordesouzabranco/pharus-api/actions/workflows/ci.yml)
+
 [**Testar ao vivo →**](https://pharus.pharus-api.workers.dev/graphql)
 
 </div>
@@ -29,6 +31,7 @@ Cadastre sites e APIs, deixe o Pharus visitá-los sozinho, acompanhe o históric
 - [Desempenho e custo no D1](#desempenho-e-custo-no-d1)
 - [Como rodar (desenvolvimento local)](#como-rodar-desenvolvimento-local)
 - [Publicar na Cloudflare](#publicar-na-cloudflare)
+- [CI/CD](#cicd)
 - [Alertas por e-mail](#alertas-por-e-mail)
 - [Autenticação (GitHub OAuth)](#autenticação-github-oauth)
 - [Exemplos](#exemplos)
@@ -159,6 +162,43 @@ npx wrangler secret put JWT_SECRET
 ```
 
 > **Já tem o Pharus publicado e só quer os índices?** Rode apenas o passo 2: o `migrations apply` aplica somente as migrations que ainda não foram aplicadas. Se as tabelas foram criadas à mão e o comando reclamar da `0001`, use `npx wrangler d1 execute pharus --remote --file=migrations/0002_indices.sql`.
+
+## CI/CD
+
+Três workflows em `.github/workflows/`, todos com `permissions: contents: read`:
+
+| Workflow | Arquivo | Quando roda | O que faz |
+|---|---|---|---|
+| **CI** | `ci.yml` | push para `main`/`master` e todo pull request | `cargo fmt --check` → `cargo clippy --all-targets -- -D warnings` → `cargo test` (sem rede, sem D1) → `cargo check --target wasm32-unknown-unknown --release` |
+| **Deploy** | `deploy.yml` | só quando a CI termina **verde** num push para `main`/`master` (ação `workflow_run`) | checkout do commit testado, Rust + alvo wasm32, cache e `wrangler deploy` (o `[build]` do `wrangler.toml` roda o `worker-build`) |
+| **Migrations** | `migrations.yml` | **manual** (`workflow_dispatch`) | `wrangler d1 migrations apply pharus --remote` — o banco muda só quando você mandar |
+
+O selo no topo do README mostra o estado da CI.
+
+### Segredos do repositório
+
+Criados em **Settings → Secrets and variables → Actions**. Não confundir com os *worker secrets* do `wrangler secret put` (JWT_SECRET, RESEND_API_KEY...), que são outra coisa:
+
+| Secret | Valor |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | token da API da Cloudflare com permissão de edição em Workers e D1 |
+| `CLOUDFLARE_ACCOUNT_ID` | id da sua conta Cloudflare (Workers & Pages → Settings) |
+
+Nenhum workflow imprime esses valores: a `wrangler-action` os repassa por variáveis de ambiente e o GitHub ainda mascara `${{ secrets.* }}` em todo log.
+
+### Como disparar as migrations
+
+1. Abra a aba **Actions** do repositório → **Migrations (D1)** → **Run workflow**.
+2. Veja o log: o wrangler aplica **somente** as migrations pendentes (o que já rodou fica registrado no banco).
+3. O deploy **nunca** toca no banco. Se uma release precisar de schema novo, dispare a migration na mão, no momento certo — antes do deploy, para mudanças aditivas.
+
+### Comportamento do deploy
+
+- **Só depois da CI:** o `workflow_run` exige `conclusion == 'success'`, `event == 'push'` e branch `main`/`master` — CI de pull request verde **nunca** dispara deploy sozinha.
+- **Nunca dois ao mesmo tempo:** o `concurrency: deploy-production` serializa as execuções e um deploy já iniciado nunca é cancelado no meio.
+- **Commit certo:** o checkout usa `head_sha` — o mesmo commit que o CI testou, não a ponta do branch.
+- **`environment: production`:** se você adicionar proteções (aprovação obrigatória) nesse environment, o deploy espera a aprovação.
+- O repo está em `master`; os workflows aceitam `main` e `master` para sobreviver à renomeação do branch.
 
 ## Alertas por e-mail
 

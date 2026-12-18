@@ -6,6 +6,7 @@ use async_graphql::{
 use futures_util::Stream;
 use send_wrapper::SendWrapper;
 use std::cell::RefCell;
+use std::sync::Arc;
 use worker::d1::{D1Database, D1Type};
 use worker::*;
 
@@ -13,6 +14,9 @@ mod auth;
 mod email;
 mod jwt;
 mod pagina;
+mod repositorio;
+
+use repositorio::{D1Repositorio, Repositorio};
 
 // ---------------------------------------------------------------------------
 // Conversão de erro: o worker::Error vira mensagem de erro do GraphQL
@@ -60,15 +64,24 @@ fn usuario_logado(ctx: &Context<'_>) -> Result<UsuarioLogado> {
         .ok_or_else(erro_nao_autenticado)
 }
 
-/// Extrai e valida o Bearer token do header. None = sem login válido (o
-/// resolver responde UNAUTHENTICATED). Segredo ausente também vira None.
-fn usuario_do_token(env: &Env, cabecalho: Option<&str>) -> Option<UsuarioLogado> {
-    // Header primeiro: sem Authorization não há o que validar (e nem logamos).
-    let bruto = cabecalho?;
-    let (esquema, token) = bruto.split_once(' ')?;
+/// Lê o token de um header `Authorization: Bearer <token>` — função pura
+/// (sem Env/Fetch), testável. Devolve `None` se o esquema não for Bearer
+/// (aceito em maiúsculas/minúsculas), se o header for vazio ou se o token
+/// estiver em branco. Espaços extras em volta do token são ignorados.
+fn extrair_token_bearer(cabecalho: &str) -> Option<&str> {
+    let (esquema, token) = cabecalho.trim().split_once(' ')?;
     if !esquema.eq_ignore_ascii_case("Bearer") {
         return None;
     }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Valida o token JWT e devolve o usuário logado. None = sem login válido (o
+/// resolver responde UNAUTHENTICATED). Segredo ausente também vira None.
+/// Quem chama já extraiu o token (`extrair_token_bearer` no header HTTP; no
+/// Durable Object, o token cru vindo do connection_init).
+fn usuario_do_token(env: &Env, token: &str) -> Option<UsuarioLogado> {
     let segredo = match env.var("JWT_SECRET") {
         Ok(v) if !v.to_string().trim().is_empty() => v.to_string(),
         _ => {
@@ -108,7 +121,7 @@ impl Monitor {
         ctx: &Context<'_>,
         limite: Option<i32>,
     ) -> Result<Vec<Checagem>> {
-        let db = ctx.data_unchecked::<D1Database>();
+        let db = ctx.data_unchecked::<Arc<D1Database>>().clone();
         let monitor_id = self.id;
         let limite = limite.unwrap_or(5);
         let out = SendWrapper::new(async move {
@@ -129,7 +142,7 @@ impl Monitor {
     }
 
     async fn incidentes(&self, ctx: &Context<'_>) -> Result<Vec<Incidente>> {
-        let db = ctx.data_unchecked::<D1Database>();
+        let db = ctx.data_unchecked::<Arc<D1Database>>().clone();
         let monitor_id = self.id;
         let out = SendWrapper::new(async move {
             let stmt = db
@@ -163,8 +176,8 @@ fn bool_ou_numero<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::de::Error;
     use serde::Deserialize;
+    use serde::de::Error;
     let valor = serde_json::Value::deserialize(deserializer)?;
     match valor {
         serde_json::Value::Bool(b) => Ok(b),
@@ -202,39 +215,19 @@ impl Query {
     /// Sessão atual: quem é o usuário atrás do token (exige login).
     async fn eu(&self, ctx: &Context<'_>) -> Result<Usuario> {
         let usuario = usuario_logado(ctx)?;
-        let db = ctx.data_unchecked::<D1Database>();
-        let id = usuario.id;
-        let out = SendWrapper::new(async move {
-            // O JWT traz sub/email; login vem do banco (leitura por PK).
-            let stmt = db
-                .prepare("SELECT id, login, email FROM usuarios WHERE id = ?")
-                .bind_refs([&D1Type::Integer(id)])?;
-            let res = stmt.all().await?;
-            res.results::<Usuario>()
-        })
-        .await;
-        let mut lista = gql(out)?;
-        lista.pop().ok_or_else(erro_nao_autenticado)
+        let repo = ctx.data_unchecked::<Arc<dyn Repositorio>>();
+        // O JWT traz id; login/email vêm do banco (leitura por PK).
+        // Usuário apagado (JWT ainda válido) → mesmo UNAUTHENTICATED.
+        repo.usuario_por_id(usuario.id)
+            .await?
+            .ok_or_else(erro_nao_autenticado)
     }
 
     /// Só os monitores de quem autenticou (índice idx_monitores_dono).
     async fn monitores(&self, ctx: &Context<'_>) -> Result<Vec<Monitor>> {
         let usuario = usuario_logado(ctx)?;
-        let db = ctx.data_unchecked::<D1Database>();
-        let dono_id = usuario.id;
-        let out = SendWrapper::new(async move {
-            let stmt = db
-                .prepare(
-                    "SELECT id, nome, url, intervalo_segundos, dono_id
-                     FROM monitores
-                     WHERE dono_id = ?",
-                )
-                .bind_refs([&D1Type::Integer(dono_id)])?;
-            let res = stmt.all().await?;
-            res.results::<Monitor>()
-        })
-        .await;
-        gql(out)
+        let repo = ctx.data_unchecked::<Arc<dyn Repositorio>>();
+        repo.monitores_do_dono(usuario.id).await
     }
 
     /// Ping público (mantida do original — não exige login).
@@ -267,29 +260,9 @@ impl Mutation {
         }
         validar_url(&url)?;
 
-        let db = ctx.data_unchecked::<D1Database>();
-        let dono_id = usuario.id;
-        let out = SendWrapper::new(async move {
-            let stmt = db
-                .prepare(
-                    "INSERT INTO monitores (nome, url, intervalo_segundos, dono_id)
-                     VALUES (?, ?, ?, ?)
-                     RETURNING id, nome, url, intervalo_segundos, dono_id",
-                )
-                .bind_refs([
-                    &D1Type::Text(&nome),
-                    &D1Type::Text(&url),
-                    &D1Type::Integer(intervalo_segundos),
-                    &D1Type::Integer(dono_id),
-                ])?;
-            let res = stmt.all().await?;
-            res.results::<Monitor>()
-        })
-        .await;
-        let mut lista = gql(out)?;
-        lista
-            .pop()
-            .ok_or_else(|| Error::new("Nenhuma linha retornada"))
+        let repo = ctx.data_unchecked::<Arc<dyn Repositorio>>();
+        repo.criar_monitor(usuario.id, &nome, &url, intervalo_segundos)
+            .await
     }
 
     // Original: `checar_agora` (linhas 146–159) — busca o monitor e roda
@@ -300,7 +273,7 @@ impl Mutation {
     // encontrado" (mensagem genérica — não revela a existência do id).
     async fn checar_agora(&self, ctx: &Context<'_>, monitor_id: i32) -> Result<Checagem> {
         let usuario = usuario_logado(ctx)?;
-        let db = ctx.data_unchecked::<D1Database>();
+        let db = ctx.data_unchecked::<Arc<D1Database>>().clone();
         let env = ctx.data_unchecked::<Env>();
         let dono_id = usuario.id;
         let out = SendWrapper::new(async move {
@@ -319,7 +292,7 @@ impl Mutation {
             let monitor = monitores
                 .pop()
                 .ok_or_else(|| worker::Error::RustError("Monitor não encontrado".to_string()))?;
-            executar_checagem(db, env, &monitor).await
+            executar_checagem(&db, env, &monitor).await
         })
         .await;
         gql(out)
@@ -329,66 +302,46 @@ impl Mutation {
         let usuario = usuario_logado(ctx)?;
         validar_url(&url)?;
 
-        let db = ctx.data_unchecked::<D1Database>();
-        let dono_id = usuario.id;
-        let out = SendWrapper::new(async move {
-            let stmt = db
-                .prepare(
-                    "UPDATE monitores SET url = ? WHERE id = ? AND dono_id = ?
-                     RETURNING id, nome, url, intervalo_segundos, dono_id",
-                )
-                .bind_refs([&D1Type::Text(&url), &D1Type::Integer(id), &D1Type::Integer(dono_id)])?;
-            let res = stmt.all().await?;
-            res.results::<Monitor>()
-        })
-        .await;
-        let mut lista = gql(out)?;
-        lista
-            .pop()
+        let repo = ctx.data_unchecked::<Arc<dyn Repositorio>>();
+        // WHERE leva dono_id: monitor de outro usuário devolve None e vira o
+        // mesmo "não encontrado" do id inexistente (sem revelar o id).
+        repo.atualizar_url(id, usuario.id, &url)
+            .await?
             .ok_or_else(|| Error::new("Monitor não encontrado"))
     }
 
     async fn remover_monitor(&self, ctx: &Context<'_>, id: i32) -> Result<bool> {
         let usuario = usuario_logado(ctx)?;
-        let db = ctx.data_unchecked::<D1Database>();
-        let dono_id = usuario.id;
-        let out = SendWrapper::new(async move {
-            // Pré-checagem de posse: sem ela, um DELETE em monitores não
-            // afetado (id de outro usuário) deixaria os DELETEs de checagens/
-            // incidentes do batch rodarem de graça. A checagem é por índice.
-            let posse = db
-                .prepare("SELECT id FROM monitores WHERE id = ? AND dono_id = ?")
-                .bind_refs([&D1Type::Integer(id), &D1Type::Integer(dono_id)])?
-                .first::<i32>(Some("id"))
-                .await?;
-            if posse.is_none() {
-                return Ok::<_, worker::Error>(false);
-            }
-            let checagens = db
-                .prepare("DELETE FROM checagens WHERE monitor_id = ?")
-                .bind_refs([&D1Type::Integer(id)])?;
-            let incidentes = db
-                .prepare("DELETE FROM incidentes WHERE monitor_id = ?")
-                .bind_refs([&D1Type::Integer(id)])?;
-            let monitor = db
-                .prepare("DELETE FROM monitores WHERE id = ? AND dono_id = ?")
-                .bind_refs([&D1Type::Integer(id), &D1Type::Integer(dono_id)])?;
-            // O batch do D1 roda as 3 instruções numa única transação
-            // (documentação: "runs the statements in order in one SQLite
-            // transaction and commits them together") — substitui o tx.begin()
-            // + commit do original. Não se escreve BEGIN/COMMIT aqui: a própria
-            // Cloudflare rejeita controle transacional dentro do batch.
-            let resultados = db.batch(vec![checagens, incidentes, monitor]).await?;
-            // Metadados do DELETE em monitores (índice 2) = rows_affected
-            let removidos = resultados
-                .get(2)
-                .and_then(|r| r.meta().ok().flatten())
-                .and_then(|m| m.changes)
-                .unwrap_or(0);
-            Ok(removidos > 0)
-        })
-        .await;
-        gql(out)
+        let repo = ctx.data_unchecked::<Arc<dyn Repositorio>>();
+        repo.remover_monitor(id, usuario.id).await
+    }
+}
+
+/// A que uma checagem deve levar o incidente — resultado de [`decidir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Acao {
+    /// Falhou e não havia incidente aberto: abrir + alertar.
+    AbrirIncidente,
+    /// Voltou a responder e havia incidente aberto: fechar + alertar.
+    FecharIncidente,
+    /// Nenhuma transição (mesmo estado): sem alerta.
+    Nada,
+}
+
+/// Decisão do vigia: o que fazer com o incidente dado o estado atual e o
+/// resultado da checagem. Função pura — as 4 combinações, sem D1/Fetch.
+///
+/// | incidente_aberto | checagem_ok | ação             |
+/// |------------------|-------------|------------------|
+/// | false            | false       | `AbrirIncidente` |
+/// | true             | true        | `FecharIncidente`|
+/// | true             | false       | `Nada` (já caiu) |
+/// | false            | true        | `Nada` (estável) |
+fn decidir(incidente_aberto: bool, checagem_ok: bool) -> Acao {
+    match (incidente_aberto, checagem_ok) {
+        (false, false) => Acao::AbrirIncidente,
+        (true, true) => Acao::FecharIncidente,
+        _ => Acao::Nada,
     }
 }
 
@@ -444,64 +397,63 @@ async fn executar_checagem(
         .pop()
         .ok_or_else(|| worker::Error::RustError("Nenhuma linha retornada".to_string()))?;
 
-    if checagem.sucesso {
-        // Antes de fechar, lê o início do incidente aberto: é ele que permite
-        // calcular a duração da queda para o e-mail de "voltou". (Busca por
-        // índice incidentes(monitor_id, fim) — barata a cada checagem.)
-        let inicio = db
-            .prepare(
-                "SELECT inicio FROM incidentes
-                 WHERE monitor_id = ? AND fim IS NULL
-                 ORDER BY id DESC LIMIT 1",
-            )
-            .bind_refs([&D1Type::Integer(monitor.id)])?
-            .first::<String>(Some("inicio"))
-            .await?;
-        let stmt = db
-            .prepare("UPDATE incidentes SET fim = ? WHERE monitor_id = ? AND fim IS NULL")
-            .bind_refs([
-                &D1Type::Text(&checagem.criada_em),
-                &D1Type::Integer(monitor.id),
-            ])?;
-        let res = stmt.run().await?;
-        let fechados = res.meta()?.and_then(|m| m.changes).unwrap_or(0);
-        if fechados > 0 {
-            notificar_evento(
-                env,
-                &EventoIncidente {
-                    tipo: "FECHADO".to_string(),
-                    monitor_id: monitor.id,
-                    monitor_nome: monitor.nome.clone(),
-                    momento: checagem.criada_em.clone(),
-                    dono_id: monitor.dono_id,
-                },
-            )
-            .await;
-            // E-mail SÓ na transição (fechados > 0) — nunca a cada checagem.
-            // Destino: e-mail do dono (vem do JOIN); monitor sem dono cai no
-            // ALERT_EMAIL dentro de email::enviar. Falhas são engolidas lá.
-            let duracao = inicio
-                .as_deref()
-                .and_then(|i| email::duracao_entre(i, &checagem.criada_em));
-            email::enviar(
-                env,
-                email::Alerta::Voltou {
-                    nome: &monitor.nome,
-                    url: &monitor.url,
-                    horario: &checagem.criada_em,
-                    duracao: duracao.as_deref(),
-                },
-                monitor.dono_email.as_deref(),
-            )
-            .await;
+    // Estado do incidente (aberto?) lido por índice; a regra de abrir/
+    // fechar/nada é a função pura `decidir`, testável sem D1 nem Fetch.
+    // Antes de decidir, lê o início do incidente aberto: no fechamento é ele
+    // que permite calcular a duração da queda para o e-mail de "voltou".
+    // (Busca por índice incidentes(monitor_id, fim) — barata a cada checagem.)
+    let inicio_aberto = db
+        .prepare(
+            "SELECT inicio FROM incidentes
+             WHERE monitor_id = ? AND fim IS NULL
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind_refs([&D1Type::Integer(monitor.id)])?
+        .first::<String>(Some("inicio"))
+        .await?;
+
+    match decidir(inicio_aberto.is_some(), checagem.sucesso) {
+        Acao::FecharIncidente => {
+            let stmt = db
+                .prepare("UPDATE incidentes SET fim = ? WHERE monitor_id = ? AND fim IS NULL")
+                .bind_refs([
+                    &D1Type::Text(&checagem.criada_em),
+                    &D1Type::Integer(monitor.id),
+                ])?;
+            let res = stmt.run().await?;
+            let fechados = res.meta()?.and_then(|m| m.changes).unwrap_or(0);
+            if fechados > 0 {
+                notificar_evento(
+                    env,
+                    &EventoIncidente {
+                        tipo: "FECHADO".to_string(),
+                        monitor_id: monitor.id,
+                        monitor_nome: monitor.nome.clone(),
+                        momento: checagem.criada_em.clone(),
+                        dono_id: monitor.dono_id,
+                    },
+                )
+                .await;
+                // E-mail SÓ na transição (fechados > 0) — nunca a cada checagem.
+                // Destino: e-mail do dono (vem do JOIN); monitor sem dono cai no
+                // ALERT_EMAIL dentro de email::enviar. Falhas são engolidas lá.
+                let duracao = inicio_aberto
+                    .as_deref()
+                    .and_then(|i| email::duracao_entre(i, &checagem.criada_em));
+                email::enviar(
+                    env,
+                    email::Alerta::Voltou {
+                        nome: &monitor.nome,
+                        url: &monitor.url,
+                        horario: &checagem.criada_em,
+                        duracao: duracao.as_deref(),
+                    },
+                    monitor.dono_email.as_deref(),
+                )
+                .await;
+            }
         }
-    } else {
-        let aberto = db
-            .prepare("SELECT id FROM incidentes WHERE monitor_id = ? AND fim IS NULL")
-            .bind_refs([&D1Type::Integer(monitor.id)])?
-            .first::<i32>(Some("id"))
-            .await?;
-        if aberto.is_none() {
+        Acao::AbrirIncidente => {
             db.prepare("INSERT INTO incidentes (monitor_id, inicio) VALUES (?, ?)")
                 .bind_refs([
                     &D1Type::Integer(monitor.id),
@@ -534,6 +486,9 @@ async fn executar_checagem(
             )
             .await;
         }
+        // Site OK e nada aberto, ou caindo e o incidente já estava aberto:
+        // nenhuma transição, nenhum alerta.
+        Acao::Nada => {}
     }
 
     Ok(checagem)
@@ -577,9 +532,15 @@ impl Subscription {
 
 type PharusSchema = Schema<Query, Mutation, Subscription>;
 
+/// Schema de produção: D1 cru (para `checarAgora`/`ultimasChecagens`/
+/// `incidentes`) + repositório D1 (para os resolvers abstraídos) + Env +
+/// usuário do request. Os testes montam outro schema, com o repositório em
+/// memória (ver `mod tests`).
 fn montar_schema(db: D1Database, env: Env, usuario: Option<UsuarioLogado>) -> PharusSchema {
+    let db = Arc::new(db);
     Schema::build(Query, Mutation, Subscription)
-        .data(db)
+        .data(db.clone())
+        .data(Arc::new(D1Repositorio::novo(db)) as Arc<dyn Repositorio>)
         .data(env)
         .data(usuario)
         .finish()
@@ -651,7 +612,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: worker::Context) -> worker::Res
         (Method::Get, "/graphql") => {
             let fonte = GraphiQLSource::build()
                 .endpoint("/graphql")
-                .subscription_endpoint("/ws") 
+                .subscription_endpoint("/ws")
                 .finish();
             Response::from_html(fonte)
         }
@@ -665,7 +626,10 @@ async fn fetch(mut req: Request, env: Env, _ctx: worker::Context) -> worker::Res
             // Header ANTES de req.json() consumir o corpo. Token inválido ou
             // ausente vira None (o resolver responde UNAUTHENTICATED).
             let cabecalho = req.headers().get("Authorization")?;
-            let usuario = usuario_do_token(&env, cabecalho.as_deref());
+            let usuario = cabecalho
+                .as_deref()
+                .and_then(extrair_token_bearer)
+                .and_then(|token| usuario_do_token(&env, token));
             let pedido: async_graphql::Request = req.json().await?;
             let resposta = montar_schema(db, env, usuario).execute(pedido).await;
             Response::from_json(&resposta)
@@ -754,17 +718,16 @@ impl DurableObject for Eventos {
                     .map(|s| s.to_string());
                 let usuario = bruto
                     .as_deref()
-                    .and_then(|s| {
-                        // Aceita "Bearer <token>" ou o token cru.
-                        Some(s.strip_prefix("Bearer ").unwrap_or(s))
-                    })
-                    .and_then(|token| usuario_do_token(&self.env, Some(token)));
+                    // Aceita "Bearer <token>" ou o token cru. (Bug corrigido:
+                    // antes o prefixo era removido e o token cru era passado
+                    // para usuario_do_token, que exige o prefixo — todo
+                    // connection_init caía em connection_error.)
+                    .map(|s| extrair_token_bearer(s).unwrap_or_else(|| s.trim()))
+                    .and_then(|token| usuario_do_token(&self.env, token));
                 match usuario {
                     Some(u) => {
                         // (re)autentica esta conexão
-                        self.conexoes
-                            .borrow_mut()
-                            .retain(|(w, _)| w != &ws);
+                        self.conexoes.borrow_mut().retain(|(w, _)| w != &ws);
                         self.conexoes.borrow_mut().push((ws.clone(), u.id));
                         let _ = ws.send_with_str(r#"{"type":"connection_ack"}"#);
                     }
@@ -870,5 +833,289 @@ impl Eventos {
                 console_log!("WS: erro ao transmitir: {}", e);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Testes das funções puras — `cargo test` (sem D1, Env, Fetch nem rede)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- decidir (a regra do vigia) ---
+
+    #[test]
+    fn decidir_abre_incidente_quando_falha_e_nada_estava_aberto() {
+        assert_eq!(decidir(false, false), Acao::AbrirIncidente);
+    }
+
+    #[test]
+    fn decidir_fecha_incidente_quando_volta_e_havia_um_aberto() {
+        assert_eq!(decidir(true, true), Acao::FecharIncidente);
+    }
+
+    #[test]
+    fn decidir_faz_nada_quando_continua_caído_com_incidente_aberto() {
+        assert_eq!(decidir(true, false), Acao::Nada);
+    }
+
+    #[test]
+    fn decidir_faz_nada_quando_está_estável_sem_incidente() {
+        assert_eq!(decidir(false, true), Acao::Nada);
+    }
+
+    // --- extrair_token_bearer (header Authorization) ---
+
+    #[test]
+    fn bearer_com_prefixo_devolve_o_token() {
+        assert_eq!(
+            extrair_token_bearer("Bearer abc.def.ghi"),
+            Some("abc.def.ghi")
+        );
+    }
+
+    #[test]
+    fn bearer_sem_prefixo_devolve_none() {
+        // Sem o esquema Bearer o header não autentica (RFC 7235).
+        assert_eq!(extrair_token_bearer("abc.def.ghi"), None);
+        assert_eq!(extrair_token_bearer(""), None);
+    }
+
+    #[test]
+    fn bearer_vazio_devolve_none() {
+        assert_eq!(extrair_token_bearer("Bearer"), None); // sem espaço
+        assert_eq!(extrair_token_bearer("Bearer "), None); // token em branco
+        assert_eq!(extrair_token_bearer("Bearer    "), None); // só espaços
+    }
+
+    #[test]
+    fn bearer_ignora_espacos_extras() {
+        assert_eq!(
+            extrair_token_bearer("Bearer   abc.def.ghi"),
+            Some("abc.def.ghi")
+        );
+        assert_eq!(
+            extrair_token_bearer("  Bearer abc.def.ghi  "),
+            Some("abc.def.ghi")
+        );
+    }
+
+    #[test]
+    fn bearer_aceita_maiusculas_e_minusculas() {
+        assert_eq!(extrair_token_bearer("bearer x.y.z"), Some("x.y.z"));
+        assert_eq!(extrair_token_bearer("BEARER x.y.z"), Some("x.y.z"));
+        assert_eq!(extrair_token_bearer("BeArEr x.y.z"), Some("x.y.z"));
+    }
+
+    #[test]
+    fn bearer_rejeita_outro_esquema() {
+        assert_eq!(extrair_token_bearer("Basic dXNlcjpwYXNz"), None);
+        assert_eq!(extrair_token_bearer("Token x.y.z"), None);
+    }
+
+    // --- Testes de GraphQL — `schema.execute` sem servidor e sem D1 ---
+
+    use crate::repositorio::MemoriaRepositorio;
+
+    /// Executa uma query/mutation no schema de teste (repositório em memória;
+    /// o usuário vai nos dados do request — como no handler real, que lê o
+    /// header antes de `req.json()`).
+    fn executar(
+        repo: &Arc<MemoriaRepositorio>,
+        usuario: Option<UsuarioLogado>,
+        consulta: &str,
+    ) -> async_graphql::Response {
+        let concreto = Arc::clone(repo);
+        let schema_repo: Arc<dyn Repositorio> = concreto;
+        let schema = Schema::build(Query, Mutation, Subscription)
+            .data(schema_repo)
+            .finish();
+        let pedido = async_graphql::Request::new(consulta).data(usuario);
+        futures_executor::block_on(schema.execute(pedido))
+    }
+
+    /// O `data` da resposta como JSON, para facilitar os asserts.
+    fn dados(resp: &async_graphql::Response) -> serde_json::Value {
+        serde_json::to_value(&resp.data).expect("data do GraphQL serializa em JSON")
+    }
+
+    /// Dois usuários, cada um com um monitor — cenário dos testes de dono.
+    fn cenario_de_dois_donos() -> Arc<MemoriaRepositorio> {
+        let repo = Arc::new(MemoriaRepositorio::novo());
+        repo.inserir_usuario(1, "ana", "ana@exemplo.com");
+        repo.inserir_usuario(2, "bruno", "bruno@exemplo.com");
+        repo.inserir_monitor(10, 1, "Site da Ana", "https://ana.exemplo.com");
+        repo.inserir_monitor(20, 2, "Site do Bruno", "https://bruno.exemplo.com");
+        repo
+    }
+
+    #[test]
+    fn ola_sem_login_devolve_a_mensagem() {
+        let repo = Arc::new(MemoriaRepositorio::novo());
+        let resp = executar(&repo, None, "{ ola }");
+        assert!(resp.errors.is_empty(), "erros: {:?}", resp.errors);
+        assert_eq!(dados(&resp)["ola"], "olá do Pharus");
+    }
+
+    #[test]
+    fn eu_sem_token_responde_unauthenticated() {
+        let repo = Arc::new(MemoriaRepositorio::novo());
+        let resp = executar(&repo, None, "{ eu { id login email } }");
+        assert_eq!(resp.errors.len(), 1, "esperava 1 erro: {:?}", resp.errors);
+        let erro = &resp.errors[0];
+        assert!(
+            erro.message.starts_with("Não autenticado"),
+            "mensagem: {}",
+            erro.message
+        );
+        // extensions.code = "UNAUTHENTICATED" (o código que os clientes checam)
+        let ext = erro.extensions.as_ref().expect("erro com extensions");
+        assert_eq!(
+            ext.get("code"),
+            Some(&Value::String("UNAUTHENTICATED".to_string()))
+        );
+        assert!(dados(&resp).is_null(), "data deveria ser null");
+    }
+
+    #[test]
+    fn eu_com_token_devolve_o_usuario_logado() {
+        let repo = Arc::new(MemoriaRepositorio::novo());
+        repo.inserir_usuario(1, "ana", "ana@exemplo.com");
+        let resp = executar(
+            &repo,
+            Some(UsuarioLogado { id: 1 }),
+            "{ eu { id login email } }",
+        );
+        assert!(resp.errors.is_empty(), "erros: {:?}", resp.errors);
+        let json = dados(&resp);
+        assert_eq!(json["eu"]["id"], 1);
+        assert_eq!(json["eu"]["login"], "ana");
+        assert_eq!(json["eu"]["email"], "ana@exemplo.com");
+    }
+
+    #[test]
+    fn monitores_so_retorna_os_do_dono() {
+        let repo = cenario_de_dois_donos();
+
+        let da_ana = executar(
+            &repo,
+            Some(UsuarioLogado { id: 1 }),
+            "{ monitores { id nome } }",
+        );
+        let json = dados(&da_ana);
+        let lista = json["monitores"].as_array().expect("monitores é lista");
+        assert_eq!(lista.len(), 1, "ana deveria ver só o seu: {json}");
+        assert_eq!(lista[0]["nome"], "Site da Ana");
+
+        let do_bruno = executar(
+            &repo,
+            Some(UsuarioLogado { id: 2 }),
+            "{ monitores { id nome } }",
+        );
+        let json = dados(&do_bruno);
+        let lista = json["monitores"].as_array().expect("monitores é lista");
+        assert_eq!(lista.len(), 1, "bruno deveria ver só o seu: {json}");
+        assert_eq!(lista[0]["nome"], "Site do Bruno");
+    }
+
+    #[test]
+    fn criar_monitor_grava_o_dono() {
+        let repo = cenario_de_dois_donos();
+        let resp = executar(
+            &repo,
+            Some(UsuarioLogado { id: 1 }),
+            r#"mutation {
+                criarMonitor(nome: "Novo site", url: "https://novo.exemplo.com", intervaloSegundos: 60) {
+                    id nome url
+                }
+            }"#,
+        );
+        assert!(resp.errors.is_empty(), "erros: {:?}", resp.errors);
+        let json = dados(&resp);
+        assert_eq!(json["criarMonitor"]["nome"], "Novo site");
+        assert_eq!(json["criarMonitor"]["url"], "https://novo.exemplo.com");
+
+        // Gravou com o dono certo: aparece para a ana...
+        let da_ana = executar(
+            &repo,
+            Some(UsuarioLogado { id: 1 }),
+            "{ monitores { nome } }",
+        );
+        assert_eq!(dados(&da_ana)["monitores"].as_array().unwrap().len(), 2);
+        assert_eq!(repo.total_de_monitores(1), 2);
+        // ...e NÃO aparece para o bruno.
+        let do_bruno = executar(
+            &repo,
+            Some(UsuarioLogado { id: 2 }),
+            "{ monitores { nome } }",
+        );
+        assert_eq!(dados(&do_bruno)["monitores"].as_array().unwrap().len(), 1);
+        assert_eq!(repo.total_de_monitores(2), 1);
+    }
+
+    #[test]
+    fn atualizar_url_falha_em_monitor_de_outro_usuario() {
+        let repo = cenario_de_dois_donos();
+
+        // O bruno tenta mexer no monitor da ana (id 10).
+        let resp = executar(
+            &repo,
+            Some(UsuarioLogado { id: 2 }),
+            r#"mutation { atualizarUrl(id: 10, url: "https://invasor.exemplo.com") { id url } }"#,
+        );
+        assert_eq!(resp.errors.len(), 1, "esperava erro: {:?}", resp.errors);
+        assert_eq!(resp.errors[0].message, "Monitor não encontrado");
+        // A URL original continua intacta.
+        let da_ana = executar(
+            &repo,
+            Some(UsuarioLogado { id: 1 }),
+            "{ monitores { url } }",
+        );
+        let json = dados(&da_ana);
+        let lista = json["monitores"].as_array().unwrap();
+        assert_eq!(lista[0]["url"], "https://ana.exemplo.com");
+
+        // E o dono atualiza normalmente (caminho feliz).
+        let ok = executar(
+            &repo,
+            Some(UsuarioLogado { id: 1 }),
+            r#"mutation { atualizarUrl(id: 10, url: "https://ana-nova.exemplo.com") { id url } }"#,
+        );
+        assert!(ok.errors.is_empty(), "erros: {:?}", ok.errors);
+        assert_eq!(
+            dados(&ok)["atualizarUrl"]["url"],
+            "https://ana-nova.exemplo.com"
+        );
+    }
+
+    #[test]
+    fn remover_monitor_falha_em_monitor_de_outro_usuario() {
+        let repo = cenario_de_dois_donos();
+
+        // removerMonitor devolve Boolean: false = não era dele (sem erro,
+        // sem dizer se o id existe).
+        let resp = executar(
+            &repo,
+            Some(UsuarioLogado { id: 2 }),
+            "mutation { removerMonitor(id: 10) }",
+        );
+        assert!(resp.errors.is_empty(), "erros: {:?}", resp.errors);
+        assert_eq!(dados(&resp)["removerMonitor"], false);
+
+        // O monitor da ana continua lá.
+        let da_ana = executar(&repo, Some(UsuarioLogado { id: 1 }), "{ monitores { id } }");
+        assert_eq!(dados(&da_ana)["monitores"].as_array().unwrap().len(), 1);
+        assert_eq!(repo.total_de_monitores(1), 1);
+
+        // O dono remove o seu sem problema.
+        let do_dono = executar(
+            &repo,
+            Some(UsuarioLogado { id: 1 }),
+            "mutation { removerMonitor(id: 10) }",
+        );
+        assert_eq!(dados(&do_dono)["removerMonitor"], true);
+        assert_eq!(repo.total_de_monitores(1), 0);
     }
 }

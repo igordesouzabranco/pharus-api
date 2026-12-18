@@ -11,9 +11,7 @@
 //! - `ALERT_EMAIL`    — destinatário (var no wrangler.toml / .dev.vars).
 //! - `ALERT_FROM`     — remetente (opcional; padrão `Pharus <onboarding@resend.dev>`).
 
-use worker::{
-    console_error, console_log, wasm_bindgen, Env, Fetch, Method, Request, RequestInit,
-};
+use worker::{Env, Fetch, Method, Request, RequestInit, console_error, console_log, wasm_bindgen};
 
 /// Um alerta a ser enviado. Só carrega dados puros (referências), nada de `Env`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

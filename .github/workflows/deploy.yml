@@ -1,0 +1,70 @@
+# CD do Pharus — publica o Worker na Cloudflare SÓ depois que a CI passou.
+#
+# Gatilho `workflow_run`: dispara quando o workflow "CI" (ci.yml) TERMINA.
+# O `if` do job garante que só um resultado verde de um PUSH para main/master
+# chega até aqui — CI de pull request (ou CI vermelha) nunca deploya.
+#
+# Por que `workflow_run` e não `needs: ci`: `needs` só funciona dentro do
+# MESMO arquivo — usá-lo exigiria fundir a CI dentro deste arquivo e apagar
+# o ci.yml (e o badge do README). Mantendo arquivos separados, cada um tem
+# uma responsabilidade e o deploy é um workflow à parte, como você pediu.
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+# Nunca dois deploys ao mesmo tempo: o grupo serializa as execuções (a
+# próxima espera a anterior terminar) e `cancel-in-progress: false` garante
+# que um deploy já iniciado nunca é cancelado no meio.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+# Só leitura do código — o deploy não escreve no repositório.
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    # CI verde + evento push + branch main/master. (O CI também roda em
+    # pull_request; `event == 'push'` e o `head_branch` filtram esses casos —
+    # um PR aprovado NÃO dispara deploy por conta própria.)
+    if: >-
+      ${{
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        (github.event.workflow_run.head_branch == 'main' ||
+         github.event.workflow_run.head_branch == 'master')
+      }}
+    runs-on: ubuntu-latest
+    # Environment "production": se você configurar proteções (aprovação
+    # obrigatória) nele, o deploy espera a aprovação antes de rodar.
+    environment: production
+    steps:
+      # O commit EXATO que o CI testou (head_sha) — não a ponta do branch,
+      # que pode ter andado se você deu push enquanto a CI rodava.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      # Rust estável + alvo do Worker. Componentes rustfmt/clippy não são
+      # necessários aqui: este job só compila (o [build] do wrangler.toml
+      # roda `worker-build --release` antes do deploy).
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Publica. Os secrets passam por variáveis de ambiente dentro da ação
+      # (nunca por echo): o GitHub ainda mascara `${{ secrets.* }}` nos logs.
+      # O comando roda o build definido em [build] do wrangler.toml.
+      # ATENÇÃO: migrations NÃO rodam aqui — ver migrations.yml.
+      - name: wrangler deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy

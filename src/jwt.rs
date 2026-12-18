@@ -8,8 +8,8 @@
 //!
 //! Segredos: o secret é o binding `JWT_SECRET` (wrangler secret put / .dev.vars).
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -58,8 +58,8 @@ pub fn duracao_sessao() -> i64 {
 /// Monta um token `header.payload.assinatura` (HS256, base64url sem padding).
 pub fn assinar_token(segredo: &str, sub: i32, email: &str, iat: i64, exp: i64) -> String {
     let header = r#"{"alg":"HS256","typ":"JWT"}"#;
-    let payload = serde_json::json!({ "sub": sub, "email": email, "iat": iat, "exp": exp })
-        .to_string();
+    let payload =
+        serde_json::json!({ "sub": sub, "email": email, "iat": iat, "exp": exp }).to_string();
     let parte1 = URL_SAFE_NO_PAD.encode(header.as_bytes());
     let parte2 = URL_SAFE_NO_PAD.encode(payload.as_bytes());
     let assinatura = assinar(segredo, &format!("{parte1}.{parte2}"));
@@ -68,11 +68,7 @@ pub fn assinar_token(segredo: &str, sub: i32, email: &str, iat: i64, exp: i64) -
 
 /// Valida um token: formato, algoritmo HS256, assinatura (comparação em tempo
 /// constante) e expiração. O tempo vem do chamador (`agora`) para ser testável.
-pub fn verificar_token(
-    segredo: &str,
-    token: &str,
-    agora: i64,
-) -> Result<Claims, ErroToken> {
+pub fn verificar_token(segredo: &str, token: &str, agora: i64) -> Result<Claims, ErroToken> {
     let partes: Vec<&str> = token.split('.').collect();
     if partes.len() != 3 {
         return Err(ErroToken::FormatoInvalido);
@@ -177,9 +173,8 @@ mod tests {
         let token = assinar_token(SEGREDO, 7, "dono@example.com", 1_000, 9_000);
         let partes: Vec<String> = token.split('.').map(|s| s.to_string()).collect();
         // Troca o sub no payload sem re-assinar.
-        let payload_ruim = URL_SAFE_NO_PAD.encode(
-            r#"{"sub":999,"email":"dono@example.com","iat":1000,"exp":9000}"#,
-        );
+        let payload_ruim = URL_SAFE_NO_PAD
+            .encode(r#"{"sub":999,"email":"dono@example.com","iat":1000,"exp":9000}"#);
         let adulterado = format!("{}.{}.{}", partes[0], payload_ruim, partes[2]);
         assert_eq!(
             verificar_token(SEGREDO, &adulterado, 1_500),

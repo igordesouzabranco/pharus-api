@@ -1,0 +1,51 @@
+# CI do Pharus — as mesmas 4 verificações que rodam localmente (ver README,
+# seção "CI/CD"): formatação, lint, testes e o check do alvo wasm do Worker.
+#
+# Gatilhos: push para main/master e qualquer pull request. (O repo está em
+# `master` hoje; `main` entra junto para não quebrar quando o branch for
+# renomeado.)
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+# Nenhum job aqui escreve no repositório — só leitura do código.
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      # Código da branch/PR (fixado por versão major).
+      - uses: actions/checkout@v4
+
+      # Rust estável + alvo wasm32-unknown-unknown (o do Worker) + componentes
+      # rustfmt e clippy. dtolnay/rust-toolchain não tem tags semver: o
+      # `@stable` É a forma documentada de fixar o canal estável.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      # Cache de target/ e ~/.cargo (a chave considera o Cargo.lock).
+      - uses: Swatinem/rust-cache@v2
+
+      # 1) Formatação — falha rápida antes dos passos caros.
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      # 2) Lint — qualquer warning antigo ou novo vira erro (sem allow).
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # 3) Testes unitários no alvo nativo — sem rede, sem D1 (ver
+      #    src/repositorio.rs: os testes usam o repositório em memória).
+      - name: cargo test
+        run: cargo test
+
+      # 4) Garante que o build do Worker (wasm32, release) compila.
+      - name: cargo check (wasm32 release)
+        run: cargo check --target wasm32-unknown-unknown --release

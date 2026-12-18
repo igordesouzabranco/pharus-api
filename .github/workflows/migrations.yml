@@ -1,0 +1,31 @@
+# Migrations do D1 — APENAS disparo manual (workflow_dispatch).
+#
+# O deploy NÃO aplica migrations (ver deploy.yml): o banco muda só quando
+# você decidir, pelo botão "Run workflow" abaixo ou pelo próprio terminal
+# (npx wrangler d1 migrations apply pharus --remote — ver README).
+name: Migrations (D1)
+
+on:
+  workflow_dispatch:
+
+# Só leitura do código — quem escreve no banco é o wrangler, com os secrets.
+permissions:
+  contents: read
+
+jobs:
+  aplicar:
+    runs-on: ubuntu-latest
+    steps:
+      # As migrations são lidas de migrations/ neste commit (a ponta do
+      # branch — é o código que você quer aplicar ao banco).
+      - uses: actions/checkout@v4
+
+      # Aplica SOMENTE as migrations ainda não aplicadas (o wrangler registra
+      # o que já rodou). Secrets por env dentro da ação + máscara do GitHub:
+      # nada disso aparece em log.
+      - name: wrangler d1 migrations apply
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: d1 migrations apply pharus --remote

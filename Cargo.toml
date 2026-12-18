@@ -30,3 +30,8 @@ base64 = "0.22" # já estava na árvore como dependência transitiva; vira dep d
 # web-sys já está na árvore (puxado pelo worker); aqui só ativamos o tipo Crypto
 # para ler globalThis.crypto.getRandomValues() no `state` do OAuth.
 web-sys = { version = "0.3", features = ["Crypto"] }
+
+[dev-dependencies]
+# Só nos testes: block_on para rodar schema.execute(...) sem servidor.
+# Dev-dependencies não entram no build do wasm nem no worker-build.
+futures-executor = "0.3"
