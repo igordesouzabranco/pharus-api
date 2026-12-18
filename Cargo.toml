@@ -23,3 +23,10 @@ chrono = "0.4"
 # Validação de URL — o original usava reqwest::Url, que é este mesmo parser
 # (o reqwest re-exporta url::Url); aqui evitamos puxar o reqwest inteiro para o wasm.
 url = "2"
+# JWT HS256 da sessão (GitHub OAuth) — puros Rust, leves e compatíveis com wasm32.
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22" # já estava na árvore como dependência transitiva; vira dep direto
+# web-sys já está na árvore (puxado pelo worker); aqui só ativamos o tipo Crypto
+# para ler globalThis.crypto.getRandomValues() no `state` do OAuth.
+web-sys = { version = "0.3", features = ["Crypto"] }

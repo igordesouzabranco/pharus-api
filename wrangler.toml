@@ -18,6 +18,17 @@ compatibility_date = "2026-12-09"
 [triggers]
 crons = ["* * * * *"]
 
+# Alertas por e-mail (Resend) — só valores NÃO sensíveis ficam aqui.
+# - ALERT_EMAIL: destinatário dos alertas (troque pelo seu e-mail).
+# - ALERT_FROM:  remetente. O padrão "Pharus <onboarding@resend.dev>" é o
+#                remetente de teste do Resend e só entrega no e-mail dono da
+#                conta; em produção use um domínio verificado.
+# A chave RESEND_API_KEY é SECRET e nunca vai aqui: `npx wrangler secret put
+# RESEND_API_KEY`. Em desenvolvimento local ela vai no .dev.vars (gitignorado).
+[vars]
+ALERT_EMAIL = "igordesouzabranco@gmail.com"
+ALERT_FROM = "Pharus <onboarding@resend.dev>"
+
 # Compila Rust -> wasm antes de subir/rodar. worker-build roda cargo + wasm-bindgen.
 [build]
 command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"

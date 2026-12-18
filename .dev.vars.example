@@ -1,0 +1,23 @@
+# Modelo de configuração local. Copie para ".dev.vars" (que está no
+# .gitignore) e preencha com os seus valores:
+#
+#   cp .dev.vars.example .dev.vars
+#
+# RESEND_API_KEY: gere em https://resend.com/api-keys (API Keys → Create Key).
+# ALERT_EMAIL:    para onde os alertas são enviados (fallback: monitores sem dono).
+# ALERT_FROM:     remetente; o de teste do Resend só entrega no dono da conta.
+RESEND_API_KEY=re_sua_chave_aqui
+ALERT_EMAIL=voce@example.com
+ALERT_FROM=Pharus <onboarding@resend.dev>
+
+# --- Autenticação GitHub OAuth (Passo 8) ---
+# Crie um OAuth App em https://github.com/settings/developers:
+#   Application name: qualquer um (ex.: Pharus local)
+#   Homepage URL:     http://127.0.0.1:8787
+#   Callback URL:     http://127.0.0.1:8787/auth/github/callback
+# Depois copie o Client ID e gere um Client secret.
+GITHUB_CLIENT_ID=seu_client_id_aqui
+GITHUB_CLIENT_SECRET=seu_client_secret_aqui
+# Segredo do JWT da sessão — gere um aleatório, ex. (PowerShell):
+#   -join ((1..64) | ForEach-Object { '{0:x}' -f (Get-Random -Max 16) })
+JWT_SECRET=seu_jwt_secret_aqui

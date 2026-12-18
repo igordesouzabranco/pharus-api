@@ -29,6 +29,8 @@ Cadastre sites e APIs, deixe o Pharus visitá-los sozinho, acompanhe o históric
 - [Desempenho e custo no D1](#desempenho-e-custo-no-d1)
 - [Como rodar (desenvolvimento local)](#como-rodar-desenvolvimento-local)
 - [Publicar na Cloudflare](#publicar-na-cloudflare)
+- [Alertas por e-mail](#alertas-por-e-mail)
+- [Autenticação (GitHub OAuth)](#autenticação-github-oauth)
 - [Exemplos](#exemplos)
 - [Diferenças em relação ao original](#diferenças-em-relação-ao-original)
 - [Estrutura do projeto](#estrutura-do-projeto)
@@ -42,6 +44,8 @@ Cadastre sites e APIs, deixe o Pharus visitá-los sozinho, acompanhe o históric
 - 📊 **Checagens** guardadas com código de resposta, tempo de resposta e sucesso ou falha (timeout de 10 s por visita).
 - 🚨 **Incidentes** automáticos: abre na primeira falha, ignora as falhas seguintes e fecha na primeira checagem bem-sucedida.
 - 📡 **Subscription** via WebSocket que transmite os eventos de incidente `ABERTO` e `FECHADO` em tempo real.
+- 📧 **Alertas por e-mail** (Resend) a cada transição de incidente: `🔴 {nome} caiu` e `🟢 {nome} voltou`, com a duração da queda.
+- 🔐 **Login com GitHub (OAuth)**: cada monitor tem um dono; sem token não há monitores, e o alerta de e-mail vai para o dono (monitores antigos usam o `ALERT_EMAIL`).
 - 🔎 Consulta flexível: pedir o monitor já com as últimas checagens e os incidentes numa query só.
 - ✅ Validação de entrada (URL com `http://` ou `https://`, nome obrigatório, intervalo mínimo de 60 segundos).
 - 💾 Dados persistidos em **D1** (banco gerenciado da Cloudflare, compatível com SQLite), com **índices** e **retenção de 7 dias** para manter o uso baixo.
@@ -57,6 +61,7 @@ Cadastre sites e APIs, deixe o Pharus visitá-los sozinho, acompanhe o históric
 | Vigia | Cron Trigger (a cada 1 minuto) |
 | Avisos em tempo real | Durable Object + WebSocket (protocolo `graphql-transport-ws`) |
 | Requisições HTTP | fetch nativo do runtime (`worker::Fetch`) |
+| Alertas por e-mail | API HTTP do [Resend](https://resend.com) (SMTP não roda em wasm) |
 
 ## Como funciona
 
@@ -69,7 +74,7 @@ Monitor ──< Incidente
 2. A cada 1 minuto o Cron Trigger procura monitores sem checagem recente (mais antiga que `intervalo_segundos - 15` segundos) e visita a URL deles, com limite de 10 segundos de espera.
 3. Cada visita vira uma checagem.
 4. Se falhou e não há incidente aberto, abre um. Se funcionou e há um aberto, fecha.
-5. Ao abrir ou fechar, o worker envia o evento ao Durable Object **Eventos**, que o transmite por WebSocket para todos os clientes inscritos na subscription.
+5. Ao abrir ou fechar, o worker envia o evento ao Durable Object **Eventos**, que o transmite por WebSocket para todos os clientes inscritos na subscription, e dispara o **e-mail de alerta** (se `RESEND_API_KEY` estiver configurada — ver [Alertas por e-mail](#alertas-por-e-mail)).
 6. No fim de cada execução, o cron apaga as checagens com mais de **7 dias**.
 
 Observações:
@@ -77,7 +82,7 @@ Observações:
 - Os horários são gravados em **UTC**.
 - O intervalo configurado é um mínimo: como o vigia acorda a cada minuto (com tolerância de 15 s), a checagem pode acontecer até alguns segundos depois.
 - Cada execução do cron tem orçamento de CPU curto (10 ms no plano gratuito) — o trabalho pesado das checagens é espera de rede (fetch com timeout de 10 s), não CPU.
-- O schema GraphQL é idêntico ao do projeto original: `monitores`, as mutations `criarMonitor`/`checarAgora`/`atualizarUrl`/`removerMonitor` e a `subscription incidenteMudou` (nenhuma query de teste extra).
+- O schema GraphQL mantém as queries e mutations do original (`monitores`, `criarMonitor`/`checarAgora`/`atualizarUrl`/`removerMonitor`, `subscription incidenteMudou`) e agora também a query pública `ola` (ping) e a query `eu` (sessão atual) — a maioria exige login, ver [Autenticação](#autenticação-github-oauth).
 
 ## Desempenho e custo no D1
 
@@ -122,6 +127,7 @@ npx wrangler dev --port 8787
 |---|---|
 | `http://127.0.0.1:8787/` | Página inicial: documentação do schema, console de requisições e avisos ao vivo |
 | `http://127.0.0.1:8787/graphql` | Playground (GraphiQL) e endpoint da API (POST) |
+| `http://127.0.0.1:8787/auth/github` | Login GitHub OAuth (redireciona e devolve o token) |
 | `ws://127.0.0.1:8787/ws` | WebSocket das subscriptions (`graphql-transport-ws`) |
 
 Notas do desenvolvimento local:
@@ -137,16 +143,185 @@ Notas do desenvolvimento local:
 # 1. crie o banco e cole o database_id devolvido no wrangler.toml
 npx wrangler d1 create pharus
 
-# 2. aplique as migrations no banco remoto (0001_init + 0002_indices)
+# 2. aplique as migrations no banco remoto (0001_init + 0002_indices + 0003_usuarios)
 npx wrangler d1 migrations apply pharus --remote
 
 # 3. publique o Worker
 npx wrangler deploy
 ```
 
+Se você vai usar o login com GitHub, configure também os secrets **antes** do deploy (ver [Autenticação](#autenticação-github-oauth)):
+
+```bash
+npx wrangler secret put GITHUB_CLIENT_ID
+npx wrangler secret put GITHUB_CLIENT_SECRET
+npx wrangler secret put JWT_SECRET
+```
+
 > **Já tem o Pharus publicado e só quer os índices?** Rode apenas o passo 2: o `migrations apply` aplica somente as migrations que ainda não foram aplicadas. Se as tabelas foram criadas à mão e o comando reclamar da `0001`, use `npx wrangler d1 execute pharus --remote --file=migrations/0002_indices.sql`.
 
+## Alertas por e-mail
+
+Quando um incidente é **aberto** (site caiu) ou **fechado** (site voltou), o Pharus envia um e-mail — e **só nessas transições**, nunca a cada checagem. O envio usa a API HTTP do [Resend](https://resend.com) (`POST https://api.resend.com/emails` com `worker::Fetch`), porque SMTP/lettre não funciona em Workers/wasm.
+
+- 🔴 `{nome} caiu` — corpo com nome, URL e horário da queda.
+- 🟢 `{nome} voltou` — corpo com nome, URL, horário e **duração da queda**.
+
+### 1. Criar a conta e a chave
+
+1. Crie uma conta em [resend.com](https://resend.com) (plano gratuito: 3.000 e-mails/mês, 100/dia).
+2. **Testar sem domínio próprio:** use o remetente de teste `Pharus <onboarding@resend.dev>` — mas atenção, com ele o Resend **só entrega para o e-mail dono da conta** (coloque o seu e-mail de cadastro em `ALERT_EMAIL`).
+3. **Enviar para qualquer endereço:** em *Domains → Add Domain*, adicione um domínio seu, siga as instruções de DNS (SPF/DKIM) e use um remetente `Algo@seudominio.com` em `ALERT_FROM`.
+4. Gere a chave em *API Keys → Create Key* e copie o valor (começa com `re_`).
+
+### 2. Configurar (produção)
+
+```bash
+# a chave é um SECRET: nunca vai para o repositório
+npx wrangler secret put RESEND_API_KEY
+```
+
+As variáveis não sensíveis já estão no `wrangler.toml` (troque pelos seus valores):
+
+```toml
+[vars]
+ALERT_EMAIL = "voce@example.com"
+ALERT_FROM = "Pharus <onboarding@resend.dev>"
+```
+
+Depois publique de novo: `npx wrangler deploy`.
+
+### 3. Configurar (desenvolvimento local)
+
+```bash
+cp .dev.vars.example .dev.vars   # .dev.vars está no .gitignore — não vai para o repo
+# edite .dev.vars e cole sua chave em RESEND_API_KEY
+npx wrangler dev --port 8787     # reinicie se já estiver rodando (o wrangler lê o .dev.vars na subida)
+```
+
+### Comportamento
+
+- **Sem `RESEND_API_KEY` (ou vazia):** o envio é pulado sem erro — aparece `Alerta por e-mail pulado: RESEND_API_KEY não configurada` no log do `wrangler dev`.
+- **Falha no envio** (rede, chave inválida, recusa 4xx/5xx do Resend): o erro é registrado com `console_error!` e o vigia segue em frente — o e-mail nunca derruba uma checagem.
+- **Só transição:** enquanto o incidente continua aberto (ou o site continua de pé), nenhuma checagem nova envia e-mail.
+- O código está em `src/email.rs`; a montagem de assunto/corpo são funções puras (sem `Env`/`Fetch`) cobertas por `cargo test`.
+
+### Testar na prática
+
+```bash
+# 1. suba o dev com a chave preenchida no .dev.vars
+npx wrangler dev --port 8787
+
+# 2. no GraphiQL (http://127.0.0.1:8787/graphql), cadastre um monitor
+#    com URL que vai falhar (o TLD .invalid nunca resolve):
+mutation { criarMonitor(nome: "Site de teste", url: "https://nao-existe.invalid", intervaloSegundos: 60) { id } }
+
+# 3. force a checagem → falha → incidente ABERTO → e-mail "🔴 ... caiu"
+mutation { checarAgora(monitorId: 1) { sucesso } }
+
+# 4. rode de novo → continua caída, incidente já aberto → NENHUM e-mail novo
+mutation { checarAgora(monitorId: 1) { sucesso } }
+
+# 5. aponte para uma URL boa e cheque → incidente FECHADO → e-mail "🟢 ... voltou"
+mutation { atualizarUrl(id: 1, url: "https://example.com") { url } }
+mutation { checarAgora(monitorId: 1) { sucesso } }
+
+# 6. limpe o teste
+mutation { removerMonitor(id: 1) }
+```
+
+No log do `wrangler dev` você deve ver: o alerta (enviado ou pulado) no passo 3, **nada** no passo 4, o alerta de volta no passo 5 e nada no passo 6. No e-mail de "voltou", a duração é a diferença entre o `inicio` do incidente e a checagem que o fechou.
+
+## Autenticação (GitHub OAuth)
+
+O Pharus usa **login com GitHub** para dar dono a cada monitor. Sem token:
+
+- `monitores`, `eu` e todas as mutations respondem o erro `UNAUTHENTICATED`;
+- a subscription exige o token no `connection_init` e **só transmite incidentes dos monitores de quem autenticou**;
+- o `ola` continua **público** (ping de saúde).
+
+Cada monitor tem um `dono_id` (a migration `0003_usuarios.sql` cria a tabela `usuarios`, adiciona a coluna e o índice). **Monitores antigos ficam sem dono** (`dono_id NULL`): eles continuam sendo checados pelo cron e o alerta de e-mail deles vai para o `ALERT_EMAIL` (fallback) — ver [Alertas por e-mail](#alertas-por-e-mail).
+
+### Como funciona o fluxo
+
+1. `GET /auth/github` — gera um `state` aleatório (UUID), guarda em cookie `HttpOnly; Secure; SameSite=Lax` (10 minutos) e redireciona para o GitHub (scope `read:user user:email`).
+2. `GET /auth/github/callback` — valida o `state` contra o cookie (rejeita se divergir), troca o `code` pelo access token, busca o usuário e o **e-mail principal verificado** da conta, faz upsert em `usuarios` e emite um **JWT HS256** (7 dias).
+3. A página devolvida mostra o token com botão **Copiar** e a instrução de uso — o access token do GitHub é descartado (nunca é gravado nem logado).
+
+O token é usado no header de cada request GraphQL:
+
+```bash
+curl -X POST http://127.0.0.1:8787/graphql \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer SEU_TOKEN" \
+  -d '{"query":"{ eu { id login email } }"}'
+```
+
+Erros de autenticação vêm com `extensions.code = "UNAUTHENTICATED"` no GraphQL. Token expirado, assinatura inválida ou alg ≠ HS256 são recusados (comparação de assinatura em tempo constante).
+
+### 1. Criar o OAuth App
+
+1. Em [github.com/settings/developers](https://github.com/settings/developers) → **New OAuth App**.
+2. **Homepage URL:** `http://127.0.0.1:8787` (local) ou a URL pública do Worker.
+3. **Authorization callback URL:** `http://127.0.0.1:8787/auth/github/callback` — em produção, `https://<seu-worker>.workers.dev/auth/github/callback`. Tem de bater **exatamente** com a origem usada no login.
+4. Copie o **Client ID** e gere um **Client secret**.
+
+### 2. Configurar (produção)
+
+```bash
+# os 3 são SECRETS: nunca vão para o repositório
+npx wrangler secret put GITHUB_CLIENT_ID
+npx wrangler secret put GITHUB_CLIENT_SECRET
+npx wrangler secret put JWT_SECRET        # gere um aleatório, ex.: 64 hex
+npx wrangler deploy
+```
+
+### 3. Configurar (desenvolvimento local)
+
+```bash
+# edite .dev.vars (está no .gitignore) e preencha:
+#   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, JWT_SECRET
+npx wrangler dev --port 8787   # reinicie: o .dev.vars só é lido na subida
+```
+
+O modelo com instruções está em `.dev.vars.example`.
+
+### Testar na prática
+
+```bash
+# 1. abra no navegador (o login redireciona e volta com o token):
+#    http://127.0.0.1:8787/auth/github
+# 2. na página final, clique em "Copiar token"
+# 3. veja a sessão (sem token → erro UNAUTHENTICATED):
+curl -X POST http://127.0.0.1:8787/graphql -H "Content-Type: application/json" \
+  -H "Authorization: Bearer SEU_TOKEN" -d '{"query":"{ eu { id login email } }"}'
+# 4. crie um monitor (vira dono dele) e liste — só os seus aparecem:
+curl -X POST http://127.0.0.1:8787/graphql -H "Content-Type: application/json" \
+  -H "Authorization: Bearer SEU_TOKEN" \
+  -d '{"query":"mutation { criarMonitor(nome: \"Meu site\", url: \"https://example.com\", intervaloSegundos: 60) { id } }"}'
+# 5. derrube o monitor e veja o e-mail chegar para o seu e-mail do GitHub:
+curl -X POST http://127.0.0.1:8787/graphql -H "Content-Type: application/json" \
+  -H "Authorization: Bearer SEU_TOKEN" \
+  -d '{"query":"mutation { atualizarUrl(id: 1, url: \"https://nao-existe.invalid\") { id } }"}'
+curl -X POST http://127.0.0.1:8787/graphql -H "Content-Type: application/json" \
+  -H "Authorization: Bearer SEU_TOKEN" -d '{"query":"mutation { checarAgora(monitorId: 1) { sucesso } }"}'
+# 6. limpe: mutation { removerMonitor(id: 1) }
+```
+
+> **Subscription:** o GraphiQL embutido não envia parâmetros de conexão — para testar o `incidenteMudou` autenticado, use um cliente `graphql-transport-ws` enviando o token no payload do `connection_init`, ex.: `{"Authorization": "Bearer SEU_TOKEN"}`.
+
+### Onde está no código
+
+| Arquivo | Papel |
+|---|---|
+| `src/auth.rs` | rotas `GET /auth/github` e `/auth/github/callback` (state, cookie, troca de código, upsert, página com o token) |
+| `src/jwt.rs` | JWT HS256 puro (`assinar_token`/`verificar_token` + testes em `cargo test`) |
+| `src/lib.rs` | extração do `Authorization: Bearer`, contexto do usuário, queries `eu`/`ola`, ownership nas mutations, filtro da subscription no Durable Object |
+| `migrations/0003_usuarios.sql` | tabela `usuarios`, coluna `monitores.dono_id` e índice |
+
 ## Exemplos
+
+> Os exemplos abaixo são para o **GraphiQL** (`/graphql`), que não envia `Authorization`. Para usar a API de verdade, adicione o header `Authorization: Bearer <token>` (veja [Autenticação](#autenticação-github-oauth)) — sem ele, `monitores` e as mutations respondem `UNAUTHENTICATED`.
 
 ### Criar um monitor
 
@@ -218,13 +393,18 @@ mutation { removerMonitor(id: 1) }
 ## Estrutura do projeto
 
 ```
-├── Cargo.toml                 worker 0.9 (d1), async-graphql 7.2.1, chrono, url...
-├── wrangler.toml              bindings: D1 (PHARUS), Durable Object (EVENTOS), cron
+├── Cargo.toml                 worker 0.9 (d1), async-graphql 7.2.1, hmac/sha2/base64 (JWT), chrono, url...
+├── wrangler.toml              bindings: D1 (PHARUS), Durable Object (EVENTOS), cron, vars de e-mail
+├── .dev.vars.example          modelo das vars locais (e-mail + OAuth; o .dev.vars real é gitignorado)
 ├── migrations/
 │   ├── 0001_init.sql          3 tabelas (SQL idêntico ao original)
-│   └── 0002_indices.sql       índices para o cron, as checagens e os incidentes
+│   ├── 0002_indices.sql       índices para o cron, as checagens e os incidentes
+│   └── 0003_usuarios.sql      tabela usuarios, monitores.dono_id e índice do dono
 ├── src/
-│   ├── lib.rs                 rotas (/, /graphql, /ws), resolvers, cron, retenção, DO "Eventos"
+│   ├── lib.rs                 rotas (/, /graphql, /ws, /auth/*), resolvers, cron, DO "Eventos"
+│   ├── auth.rs                fluxo GitHub OAuth (state/cookie, troca de código, página do token)
+│   ├── jwt.rs                 JWT HS256 (assinar/verificar + testes)
+│   ├── email.rs               alertas por e-mail (Resend): montagem pura + envio via Fetch
 │   └── pagina.rs              página inicial (HTML/CSS/JS servido em GET /)
 └── assets/img/                logo e card de compartilhamento
 ```
@@ -232,8 +412,8 @@ mutation { removerMonitor(id: 1) }
 ## Próximos passos
 
 - [x] Índices e retenção de checagens para reduzir leituras no D1
+- [x] Autenticação (GitHub OAuth + dono por monitor + JWT)
 - [ ] Testes automatizados
-- [ ] Autenticação
 - [ ] Migrar dados do `pharus.db` original para o D1
 
 ## Autor

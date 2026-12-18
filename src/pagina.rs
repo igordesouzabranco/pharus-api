@@ -4,7 +4,7 @@ pub const PAGINA_HTML: &str = r##"<!DOCTYPE html>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Pharus API — Monitoramento de Uptime em GraphQL</title>
-  <meta name="description" content="API GraphQL de monitoramento de uptime em Rust e Cloudflare Workers: monitores, checagens, incidentes automáticos e avisos em tempo real por WebSocket.">
+  <meta name="description" content="API GraphQL de monitoramento de uptime em Rust e Cloudflare Workers: login com GitHub, monitores por dono, checagens, incidentes automáticos e avisos em tempo real por WebSocket.">
   <!-- Open Graph + Twitter Card: o LinkedIn usa estas tags para montar o card
        de pré-visualização do link (sem elas, ele falha com "não foi possível
        gerar uma pré-visualização"). A imagem mora no GitHub (repo público),
@@ -12,7 +12,7 @@ pub const PAGINA_HTML: &str = r##"<!DOCTYPE html>
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Pharus API">
   <meta property="og:title" content="Pharus API — Monitoramento de Uptime em GraphQL">
-  <meta property="og:description" content="API GraphQL de monitoramento de uptime em Rust e Cloudflare Workers: monitores, checagens, incidentes automáticos e avisos em tempo real por WebSocket.">
+  <meta property="og:description" content="API GraphQL de monitoramento de uptime em Rust e Cloudflare Workers: login com GitHub, monitores por dono, checagens, incidentes automáticos e avisos em tempo real por WebSocket.">
   <meta property="og:url" content="https://pharus.pharus-api.workers.dev/">
   <meta property="og:image" content="https://raw.githubusercontent.com/igordesouzabranco/pharus-api/master/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
@@ -20,7 +20,7 @@ pub const PAGINA_HTML: &str = r##"<!DOCTYPE html>
   <meta property="og:image:alt" content="Pharus API — Monitoramento de Uptime em GraphQL">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Pharus API — Monitoramento de Uptime em GraphQL">
-  <meta name="twitter:description" content="API GraphQL de monitoramento de uptime em Rust e Cloudflare Workers: monitores, checagens, incidentes automáticos e avisos em tempo real por WebSocket.">
+  <meta name="twitter:description" content="API GraphQL de monitoramento de uptime em Rust e Cloudflare Workers: login com GitHub, monitores por dono, checagens, incidentes automáticos e avisos em tempo real por WebSocket.">
   <meta name="twitter:image" content="https://raw.githubusercontent.com/igordesouzabranco/pharus-api/master/assets/img/og-card.png">
   <meta name="twitter:image:alt" content="Pharus API — Monitoramento de Uptime em GraphQL">
   <!-- favicon vazio: evita o 404 do GET /favicon.ico que todo navegador pede -->
@@ -158,13 +158,14 @@ pub const PAGINA_HTML: &str = r##"<!DOCTYPE html>
       background: linear-gradient(135deg, var(--accent-claro), var(--accent-fundo));
       box-shadow: 0 0 10px rgba(243, 128, 32, .35);
     }
-    textarea {
+    textarea, input[type="password"] {
       width: 100%; padding: .65rem .75rem; background: #0b0f14; color: var(--text);
       border: 1px solid var(--border); border-radius: 8px;
       font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
       font-size: .88rem; resize: vertical; line-height: 1.55;
     }
-    textarea:focus {
+    input[type="password"] { margin-bottom: .75rem; }
+    textarea:focus, input[type="password"]:focus {
       outline: none; border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(243, 128, 32, .18);
     }
@@ -245,7 +246,8 @@ pub const PAGINA_HTML: &str = r##"<!DOCTYPE html>
       ou volta. Escrito em Rust, rodando no Cloudflare Workers (wasm), com D1 e Durable Objects.</p>
     <div class="badges">
       <span class="badge"><span class="dot busy" id="dot"></span><span id="status">verificando…</span></span>
-      <a class="badge laranja" href="/graphql" title="Abrir o playground GraphiQL">GraphiQL</a>
+      <a class="badge laranja" href="/auth/github" title="Entrar com GitHub e receber o token de acesso">Login com GitHub</a>
+      <a class="badge" href="/graphql" title="Abrir o playground GraphiQL">GraphiQL</a>
       <span class="badge roxo">subscription via WebSocket</span>
       <span class="badge">Cron a cada 1 min</span>
       <span class="badge verde">MIT</span>
@@ -256,18 +258,24 @@ pub const PAGINA_HTML: &str = r##"<!DOCTYPE html>
   <section class="card">
     <h2>Começar em 3 passos</h2>
     <ol class="passos">
-      <li><strong>Sem autenticação</strong> — faça uma <code>POST</code> em <code>/graphql</code>:
+      <li><strong>Entre com GitHub</strong> — abra <a href="/auth/github"><code>/auth/github</code></a>,
+        faça o login e copie o <strong>token</strong> da página final (botão "Copiar token").
+        A query pública <code>{ ola }</code> não precisa de token.</li>
+      <li><strong>Faça uma <code>POST</code> em <code>/graphql</code></strong> com o token no header:
         <pre>POST /graphql
 Content-Type: application/json
+Authorization: Bearer SEU_TOKEN
 
-{ "query": "{ monitores { id nome url } }" }</pre>
+{ "query": "{ eu { id login email } }" }</pre>
       </li>
-      <li><strong>Ou abra o <a href="/graphql">GraphiQL</a></strong> — playground com
-        introspecção do schema e botão de subscription.</li>
-      <li><strong>Use o <a href="#console">console</a> aqui embaixo</strong>, veja os
-        <a href="#schema">campos do schema</a> ou acompanhe os avisos
+      <li><strong>Use o <a href="#console">console</a> aqui embaixo</strong> (cole o token no campo),
+        veja os <a href="#schema">campos do schema</a> ou acompanhe os avisos
         <a href="#ao-vivo">ao vivo</a>.</li>
     </ol>
+
+    <p class="tag">Sem token, <code>monitores</code>, <code>eu</code> e todas as mutations respondem
+      o erro <code>UNAUTHENTICATED</code>. O <a href="/graphql">GraphiQL</a> não envia o header
+      <code>Authorization</code> — use-o para introspecção, <code>{ ola }</code> e o console acima.</p>
 
     <h3>Endpoints</h3>
     <table>
@@ -276,17 +284,24 @@ Content-Type: application/json
       <tr><td><span class="m query">GET</span></td><td><code>/</code></td><td>Esta página</td></tr>
       <tr><td><span class="m query">GET</span></td><td><code>/graphql</code></td><td>GraphiQL (playground)</td></tr>
       <tr><td><span class="m mutation">POST</span></td><td><code>/graphql</code></td><td>Executa a query, mutation ou subscription</td></tr>
-      <tr><td><span class="m subscription">WS</span></td><td><code>/ws</code></td><td>WebSocket <code>graphql-transport-ws</code> (avisos de incidente)</td></tr>
+      <tr><td><span class="m query">GET</span></td><td><code>/auth/github</code></td><td>Login GitHub OAuth — redireciona e devolve a página com o token</td></tr>
+      <tr><td><span class="m query">GET</span></td><td><code>/auth/github/callback</code></td><td>Retorno do GitHub: valida o <code>state</code>, cria a sessão e emite o JWT</td></tr>
+      <tr><td><span class="m subscription">WS</span></td><td><code>/ws</code></td><td>WebSocket <code>graphql-transport-ws</code> (avisos de incidente; token no <code>connection_init</code>)</td></tr>
       </tbody>
     </table>
   </section>
 
   <section class="card" id="console">
     <h2>Console de requisições</h2>
-    <p class="tag">Faça consultas reais a esta API. As <span class="m mutation">mutations</span>
-      alteram o banco de demonstração — revise a query antes de enviar.</p>
+    <p class="tag">Faça consultas reais a esta API. Cole o token de <a href="/auth/github"><code>/auth/github</code></a>
+      para autenticar (ele fica só nesta aba, no <code>sessionStorage</code>). Sem token, as
+      <span class="m mutation">mutations</span> e as queries privadas respondem <code>UNAUTHENTICATED</code> —
+      revise a query antes de enviar.</p>
 
     <form id="form-req">
+      <label for="req-token" class="tag">Token (header Authorization)</label>
+      <input type="password" id="req-token" placeholder="cole o token de /auth/github — vazio = sem login"
+        autocomplete="off" spellcheck="false">
       <label for="req-query" class="tag">Query GraphQL</label>
       <textarea id="req-query" rows="9" spellcheck="false">{
   monitores {
@@ -312,7 +327,9 @@ Content-Type: application/json
   <section class="card" id="ao-vivo">
     <h2>Avisos em tempo real</h2>
     <p class="tag">A subscription <code>incidenteMudou</code> transmite <code>ABERTO</code> e
-      <code>FECHADO</code> pelo Durable Object "Eventos". Conecte e depois dispare uma falha
+      <code>FECHADO</code> pelo Durable Object "Eventos" — <strong>com token</strong>: ele vai no
+      <code>connection_init</code> (use o campo do <a href="#console">console</a>) e você só recebe
+      eventos dos <strong>seus</strong> monitores. Conecte e depois dispare uma falha
       (ex.: <code>checarAgora</code> numa URL ruim) para ver o evento chegar.</p>
     <div class="barra">
       <span class="badge"><span class="dot" id="ws-dot"></span><span id="ws-info">desconectado</span></span>
@@ -338,20 +355,30 @@ Content-Type: application/json
       <thead><tr><th>Campo</th><th>Tipo</th><th>Descrição</th></tr></thead>
       <tbody>
       <tr>
+        <td><code>ola</code></td><td><code>String!</code></td>
+        <td>Ping público de saúde — responde sem token.</td>
+      </tr>
+      <tr>
+        <td><code>eu</code></td><td><code>Usuario!</code></td>
+        <td>Sessão atual (<code>id</code>, <code>login</code>, <code>email</code>). Exige login.</td>
+      </tr>
+      <tr>
         <td><code>monitores</code></td><td><code>[Monitor!]!</code></td>
-        <td>Todos os monitores cadastrados.</td>
+        <td>Os monitores <strong>do usuário autenticado</strong> (cada monitor tem um dono).</td>
       </tr>
       </tbody>
     </table>
 
     <h3>Mutations</h3>
+    <p class="tag">Todas exigem login e só agem em monitor <strong>próprio</strong> — id de outro
+      usuário responde como se não existisse.</p>
     <table>
       <thead><tr><th>Mutation</th><th>Retorno</th><th>Descrição</th></tr></thead>
       <tbody>
       <tr>
         <td><code>criarMonitor(nome: String!, url: String!, intervaloSegundos: Int!)</code></td>
         <td><code>Monitor!</code></td>
-        <td>Cria um monitor. Nome vazio, intervalo &lt; 60 ou URL sem <code>http(s)://</code> → erro.</td>
+        <td>Cria um monitor e você vira o dono dele. Nome vazio, intervalo &lt; 60 ou URL sem <code>http(s)://</code> → erro.</td>
       </tr>
       <tr>
         <td><code>checarAgora(monitorId: Int!)</code></td>
@@ -375,6 +402,10 @@ Content-Type: application/json
     <table>
       <thead><tr><th>Type</th><th>Campos</th></tr></thead>
       <tbody>
+      <tr>
+        <td><code>Usuario</code></td>
+        <td><code>id: Int!</code> · <code>login: String!</code> · <code>email: String!</code></td>
+      </tr>
       <tr>
         <td><code>Monitor</code></td>
         <td><code>id: Int!</code> · <code>nome: String!</code> · <code>url: String!</code> ·
@@ -441,10 +472,15 @@ Content-Type: application/json
     <table>
       <thead><tr><th>Mensagem</th><th>Quando</th></tr></thead>
       <tbody>
+      <tr><td><code>Não autenticado: faça login em /auth/github e envie o header Authorization: Bearer &lt;token&gt;</code></td>
+        <td><code>eu</code>, <code>monitores</code> ou qualquer mutation sem token — vem com
+          <code>extensions.code = "UNAUTHENTICATED"</code></td></tr>
+      <tr><td><code>Não autenticado: envie o JWT no payload do connection_init</code></td>
+        <td>subscription no <code>/ws</code> sem token (ou com token inválido)</td></tr>
       <tr><td><code>O nome não pode ficar vazio</code></td><td><code>criarMonitor</code> com nome em branco</td></tr>
       <tr><td><code>O intervalo mínimo é de 60 segundos</code></td><td><code>criarMonitor</code> com <code>intervaloSegundos</code> menor que 60</td></tr>
       <tr><td><code>URL inválida: use um endereço completo começando com http:// ou https://</code></td><td><code>criarMonitor</code> / <code>atualizarUrl</code> com URL fora do padrão</td></tr>
-      <tr><td><code>Monitor não encontrado</code></td><td><code>checarAgora</code> / <code>atualizarUrl</code> com id inexistente</td></tr>
+      <tr><td><code>Monitor não encontrado</code></td><td><code>checarAgora</code> / <code>atualizarUrl</code> / <code>removerMonitor</code> com id inexistente <strong>ou de outro usuário</strong></td></tr>
       <tr><td><code>Subscription não suportada (esperado incidenteMudou)</code></td><td>subscribe de outra query no <code>/ws</code></td></tr>
       </tbody>
     </table>
@@ -501,11 +537,25 @@ Content-Type: application/json
     var campoQuery = pegar('req-query');
     var botaoEnviar = pegar('btn-enviar');
     var msg = pegar('msg');
+    var campoToken = pegar('req-token');
+
+    // Token: guardado só nesta aba (sessionStorage) — some ao fechar. Nada é
+    // enviado a nenhum lugar além do próprio /graphql desta origem.
+    try {
+      campoToken.value = sessionStorage.getItem('pharus_token') || '';
+      campoToken.addEventListener('change', function () {
+        try { sessionStorage.setItem('pharus_token', campoToken.value.trim()); } catch (e) { /* sem storage */ }
+      });
+    } catch (e) { /* sem sessionStorage: o campo continua funcionando */ }
 
     // Atalhos: queries de leitura enviam na hora; mutations/subscription só
     // preenchem o campo (escrita altera o banco de demonstração — o usuário
     // revisa antes de clicar Enviar). Todas multi-linha, indentadas.
     var ATALHOS = [
+      {
+        rotulo: 'ola (pública)', tipo: 'query', enviar: true,
+        query: '{\n  ola\n}'
+      },
       {
         rotulo: 'monitores', tipo: 'query', enviar: true,
         query: '{\n  monitores {\n    id\n    nome\n    url\n    intervaloSegundos\n  }\n}'
@@ -604,9 +654,15 @@ Content-Type: application/json
       mostrarMensagem(msg, '', '');
       var inicio = Date.now();
 
+      // Token (se houver) vira header Authorization — sem ele a API responde
+      // UNAUTHENTICATED nas queries/mutations privadas.
+      var cabecalhos = { 'Content-Type': 'application/json', Accept: 'application/json' };
+      var token = pegar('req-token').value.trim();
+      if (token) { cabecalhos['Authorization'] = 'Bearer ' + token; }
+
       fetch('/graphql', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: cabecalhos,
         body: JSON.stringify({ query: consulta })
       })
         .then(function (r) {
@@ -673,7 +729,12 @@ Content-Type: application/json
       wsEstado('busy', 'conectando…', 'Desconectar');
 
       ws.onopen = function () {
-        ws.send(JSON.stringify({ type: 'connection_init' }));
+        // Token no payload do connection_init (o Durable Object valida antes
+        // de aceitar o subscribe) — mesmo token do campo do console.
+        var init = { type: 'connection_init' };
+        var tk = pegar('req-token').value.trim();
+        if (tk) { init.payload = { Authorization: 'Bearer ' + tk }; }
+        ws.send(JSON.stringify(init));
       };
 
       ws.onmessage = function (evento) {
@@ -699,6 +760,12 @@ Content-Type: application/json
             '<strong>' + wsEscapar(ev.monitorNome) + '</strong>' +
             '<span class="tag">monitor #' + Number(ev.monitorId) + '</span>'
           );
+        } else if (msg.type === 'connection_error') {
+          var txt = (msg.payload && msg.payload.message) || 'token ausente ou inválido';
+          wsEstado('', 'recusado', 'Conectar');
+          wsAdicionarLinha('<span class="m err">connection_error</span> ' + wsEscapar(txt) +
+            ' — cole o token no console antes de conectar.');
+          try { ws.close(); } catch (e) { /* já fechando */ }
         } else if (msg.type === 'error') {
           var textoErro = (msg.payload && msg.payload[0] && msg.payload[0].message) || 'erro';
           wsAdicionarLinha('<span class="m err">erro</span> ' + wsEscapar(textoErro));

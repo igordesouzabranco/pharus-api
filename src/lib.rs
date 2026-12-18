@@ -1,6 +1,7 @@
 use async_graphql::http::GraphiQLSource;
 use async_graphql::{
-    ComplexObject, Context, Error, Object, Result, Schema, SimpleObject, Subscription,
+    ComplexObject, Context, Error, ErrorExtensionValues, Object, Result, Schema, SimpleObject,
+    Subscription, Value,
 };
 use futures_util::Stream;
 use send_wrapper::SendWrapper;
@@ -8,6 +9,9 @@ use std::cell::RefCell;
 use worker::d1::{D1Database, D1Type};
 use worker::*;
 
+mod auth;
+mod email;
+mod jwt;
 mod pagina;
 
 // ---------------------------------------------------------------------------
@@ -17,6 +21,63 @@ mod pagina;
 
 fn gql<T>(resultado: worker::Result<T>) -> Result<T> {
     resultado.map_err(|e| Error::new(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Autenticação — usuário extraído do JWT (header Authorization: Bearer <token>)
+// ---------------------------------------------------------------------------
+
+/// Usuário logado guardado no contexto do async-graphql (None = sem login).
+/// Só o id é necessário aqui — `eu` lê id/login/email do banco por PK.
+#[derive(Clone)]
+struct UsuarioLogado {
+    id: i32,
+}
+
+/// Tipo GraphQL de `eu` — id, login e email do usuário autenticado.
+#[derive(SimpleObject, Clone, serde::Deserialize)]
+struct Usuario {
+    id: i32,
+    login: String,
+    email: String,
+}
+
+/// Erro padrão de autenticação — extensions.code = UNAUTHENTICATED.
+fn erro_nao_autenticado() -> Error {
+    let mut erro = Error::new(
+        "Não autenticado: faça login em /auth/github e envie o header Authorization: Bearer <token>",
+    );
+    let mut ext = ErrorExtensionValues::default();
+    ext.set("code", Value::String("UNAUTHENTICATED".to_string()));
+    erro.extensions = Some(ext);
+    erro
+}
+
+/// Usuário logado a partir do contexto — ou UNAUTHENTICATED.
+fn usuario_logado(ctx: &Context<'_>) -> Result<UsuarioLogado> {
+    ctx.data_unchecked::<Option<UsuarioLogado>>()
+        .clone()
+        .ok_or_else(erro_nao_autenticado)
+}
+
+/// Extrai e valida o Bearer token do header. None = sem login válido (o
+/// resolver responde UNAUTHENTICATED). Segredo ausente também vira None.
+fn usuario_do_token(env: &Env, cabecalho: Option<&str>) -> Option<UsuarioLogado> {
+    // Header primeiro: sem Authorization não há o que validar (e nem logamos).
+    let bruto = cabecalho?;
+    let (esquema, token) = bruto.split_once(' ')?;
+    if !esquema.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    let segredo = match env.var("JWT_SECRET") {
+        Ok(v) if !v.to_string().trim().is_empty() => v.to_string(),
+        _ => {
+            console_log!("JWT_SECRET não configurada: requests serão tratados como anônimos");
+            return None;
+        }
+    };
+    let claims = jwt::verificar_token(&segredo, token, jwt::agora_segundos()).ok()?;
+    Some(UsuarioLogado { id: claims.sub })
 }
 
 // ---------------------------------------------------------------------------
@@ -30,6 +91,14 @@ struct Monitor {
     nome: String,
     url: String,
     intervalo_segundos: i32,
+    /// Dono do monitor (monitores antigos: NULL). Uso interno — fora do schema.
+    #[serde(default)]
+    #[graphql(skip)]
+    dono_id: Option<i32>,
+    /// E-mail do dono, vindo do JOIN com `usuarios` nas queries do vigia.
+    #[serde(default)]
+    #[graphql(skip)]
+    dono_email: Option<String>,
 }
 
 #[ComplexObject]
@@ -119,21 +188,58 @@ struct EventoIncidente {
     monitor_id: i32,
     monitor_nome: String,
     momento: String,
+    /// Dono do monitor — só o Durable Object usa (filtro de quem recebe a
+    /// subscription). Fora do schema GraphQL.
+    #[serde(default)]
+    #[graphql(skip)]
+    dono_id: Option<i32>,
 }
 
 struct Query;
 
 #[Object]
 impl Query {
-    async fn monitores(&self, ctx: &Context<'_>) -> Result<Vec<Monitor>> {
+    /// Sessão atual: quem é o usuário atrás do token (exige login).
+    async fn eu(&self, ctx: &Context<'_>) -> Result<Usuario> {
+        let usuario = usuario_logado(ctx)?;
         let db = ctx.data_unchecked::<D1Database>();
+        let id = usuario.id;
         let out = SendWrapper::new(async move {
-            let stmt = db.prepare("SELECT id, nome, url, intervalo_segundos FROM monitores");
+            // O JWT traz sub/email; login vem do banco (leitura por PK).
+            let stmt = db
+                .prepare("SELECT id, login, email FROM usuarios WHERE id = ?")
+                .bind_refs([&D1Type::Integer(id)])?;
+            let res = stmt.all().await?;
+            res.results::<Usuario>()
+        })
+        .await;
+        let mut lista = gql(out)?;
+        lista.pop().ok_or_else(erro_nao_autenticado)
+    }
+
+    /// Só os monitores de quem autenticou (índice idx_monitores_dono).
+    async fn monitores(&self, ctx: &Context<'_>) -> Result<Vec<Monitor>> {
+        let usuario = usuario_logado(ctx)?;
+        let db = ctx.data_unchecked::<D1Database>();
+        let dono_id = usuario.id;
+        let out = SendWrapper::new(async move {
+            let stmt = db
+                .prepare(
+                    "SELECT id, nome, url, intervalo_segundos, dono_id
+                     FROM monitores
+                     WHERE dono_id = ?",
+                )
+                .bind_refs([&D1Type::Integer(dono_id)])?;
             let res = stmt.all().await?;
             res.results::<Monitor>()
         })
         .await;
         gql(out)
+    }
+
+    /// Ping público (mantida do original — não exige login).
+    async fn ola(&self) -> String {
+        "olá do Pharus".to_string()
     }
 }
 
@@ -152,6 +258,7 @@ impl Mutation {
         url: String,
         intervalo_segundos: i32,
     ) -> Result<Monitor> {
+        let usuario = usuario_logado(ctx)?;
         if nome.trim().is_empty() {
             return Err(Error::new("O nome não pode ficar vazio"));
         }
@@ -161,17 +268,19 @@ impl Mutation {
         validar_url(&url)?;
 
         let db = ctx.data_unchecked::<D1Database>();
+        let dono_id = usuario.id;
         let out = SendWrapper::new(async move {
             let stmt = db
                 .prepare(
-                    "INSERT INTO monitores (nome, url, intervalo_segundos)
-                     VALUES (?, ?, ?)
-                     RETURNING id, nome, url, intervalo_segundos",
+                    "INSERT INTO monitores (nome, url, intervalo_segundos, dono_id)
+                     VALUES (?, ?, ?, ?)
+                     RETURNING id, nome, url, intervalo_segundos, dono_id",
                 )
                 .bind_refs([
                     &D1Type::Text(&nome),
                     &D1Type::Text(&url),
                     &D1Type::Integer(intervalo_segundos),
+                    &D1Type::Integer(dono_id),
                 ])?;
             let res = stmt.all().await?;
             res.results::<Monitor>()
@@ -186,14 +295,25 @@ impl Mutation {
     // Original: `checar_agora` (linhas 146–159) — busca o monitor e roda
     // executar_checagem. Diferença: no original, id inexistente virava o erro
     // "No rows returned by a query..." do sqlx; aqui viramos "Monitor não
-    // encontrado" (mesma falha, mensagem mais clara).
+    // encontrado" (mesma falha, mensagem mais clara). Com dono: o WHERE leva
+    // `dono_id = ?`, então monitor de outro usuário também vira "não
+    // encontrado" (mensagem genérica — não revela a existência do id).
     async fn checar_agora(&self, ctx: &Context<'_>, monitor_id: i32) -> Result<Checagem> {
+        let usuario = usuario_logado(ctx)?;
         let db = ctx.data_unchecked::<D1Database>();
         let env = ctx.data_unchecked::<Env>();
+        let dono_id = usuario.id;
         let out = SendWrapper::new(async move {
+            // JOIN com usuarios: o e-mail do dono sai daqui (mesma leitura já
+            // feita para achar o monitor — sem consulta extra).
             let stmt = db
-                .prepare("SELECT id, nome, url, intervalo_segundos FROM monitores WHERE id = ?")
-                .bind_refs([&D1Type::Integer(monitor_id)])?;
+                .prepare(
+                    "SELECT m.id, m.nome, m.url, m.intervalo_segundos, m.dono_id, u.email AS dono_email
+                     FROM monitores m
+                     LEFT JOIN usuarios u ON u.id = m.dono_id
+                     WHERE m.id = ? AND m.dono_id = ?",
+                )
+                .bind_refs([&D1Type::Integer(monitor_id), &D1Type::Integer(dono_id)])?;
             let res = stmt.all().await?;
             let mut monitores = res.results::<Monitor>()?;
             let monitor = monitores
@@ -206,16 +326,18 @@ impl Mutation {
     }
 
     async fn atualizar_url(&self, ctx: &Context<'_>, id: i32, url: String) -> Result<Monitor> {
+        let usuario = usuario_logado(ctx)?;
         validar_url(&url)?;
 
         let db = ctx.data_unchecked::<D1Database>();
+        let dono_id = usuario.id;
         let out = SendWrapper::new(async move {
             let stmt = db
                 .prepare(
-                    "UPDATE monitores SET url = ? WHERE id = ?
-                     RETURNING id, nome, url, intervalo_segundos",
+                    "UPDATE monitores SET url = ? WHERE id = ? AND dono_id = ?
+                     RETURNING id, nome, url, intervalo_segundos, dono_id",
                 )
-                .bind_refs([&D1Type::Text(&url), &D1Type::Integer(id)])?;
+                .bind_refs([&D1Type::Text(&url), &D1Type::Integer(id), &D1Type::Integer(dono_id)])?;
             let res = stmt.all().await?;
             res.results::<Monitor>()
         })
@@ -227,8 +349,21 @@ impl Mutation {
     }
 
     async fn remover_monitor(&self, ctx: &Context<'_>, id: i32) -> Result<bool> {
+        let usuario = usuario_logado(ctx)?;
         let db = ctx.data_unchecked::<D1Database>();
+        let dono_id = usuario.id;
         let out = SendWrapper::new(async move {
+            // Pré-checagem de posse: sem ela, um DELETE em monitores não
+            // afetado (id de outro usuário) deixaria os DELETEs de checagens/
+            // incidentes do batch rodarem de graça. A checagem é por índice.
+            let posse = db
+                .prepare("SELECT id FROM monitores WHERE id = ? AND dono_id = ?")
+                .bind_refs([&D1Type::Integer(id), &D1Type::Integer(dono_id)])?
+                .first::<i32>(Some("id"))
+                .await?;
+            if posse.is_none() {
+                return Ok::<_, worker::Error>(false);
+            }
             let checagens = db
                 .prepare("DELETE FROM checagens WHERE monitor_id = ?")
                 .bind_refs([&D1Type::Integer(id)])?;
@@ -236,8 +371,8 @@ impl Mutation {
                 .prepare("DELETE FROM incidentes WHERE monitor_id = ?")
                 .bind_refs([&D1Type::Integer(id)])?;
             let monitor = db
-                .prepare("DELETE FROM monitores WHERE id = ?")
-                .bind_refs([&D1Type::Integer(id)])?;
+                .prepare("DELETE FROM monitores WHERE id = ? AND dono_id = ?")
+                .bind_refs([&D1Type::Integer(id), &D1Type::Integer(dono_id)])?;
             // O batch do D1 roda as 3 instruções numa única transação
             // (documentação: "runs the statements in order in one SQLite
             // transaction and commits them together") — substitui o tx.begin()
@@ -250,7 +385,7 @@ impl Mutation {
                 .and_then(|r| r.meta().ok().flatten())
                 .and_then(|m| m.changes)
                 .unwrap_or(0);
-            Ok::<_, worker::Error>(removidos > 0)
+            Ok(removidos > 0)
         })
         .await;
         gql(out)
@@ -310,6 +445,18 @@ async fn executar_checagem(
         .ok_or_else(|| worker::Error::RustError("Nenhuma linha retornada".to_string()))?;
 
     if checagem.sucesso {
+        // Antes de fechar, lê o início do incidente aberto: é ele que permite
+        // calcular a duração da queda para o e-mail de "voltou". (Busca por
+        // índice incidentes(monitor_id, fim) — barata a cada checagem.)
+        let inicio = db
+            .prepare(
+                "SELECT inicio FROM incidentes
+                 WHERE monitor_id = ? AND fim IS NULL
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind_refs([&D1Type::Integer(monitor.id)])?
+            .first::<String>(Some("inicio"))
+            .await?;
         let stmt = db
             .prepare("UPDATE incidentes SET fim = ? WHERE monitor_id = ? AND fim IS NULL")
             .bind_refs([
@@ -326,7 +473,25 @@ async fn executar_checagem(
                     monitor_id: monitor.id,
                     monitor_nome: monitor.nome.clone(),
                     momento: checagem.criada_em.clone(),
+                    dono_id: monitor.dono_id,
                 },
+            )
+            .await;
+            // E-mail SÓ na transição (fechados > 0) — nunca a cada checagem.
+            // Destino: e-mail do dono (vem do JOIN); monitor sem dono cai no
+            // ALERT_EMAIL dentro de email::enviar. Falhas são engolidas lá.
+            let duracao = inicio
+                .as_deref()
+                .and_then(|i| email::duracao_entre(i, &checagem.criada_em));
+            email::enviar(
+                env,
+                email::Alerta::Voltou {
+                    nome: &monitor.nome,
+                    url: &monitor.url,
+                    horario: &checagem.criada_em,
+                    duracao: duracao.as_deref(),
+                },
+                monitor.dono_email.as_deref(),
             )
             .await;
         }
@@ -351,7 +516,21 @@ async fn executar_checagem(
                     monitor_id: monitor.id,
                     monitor_nome: monitor.nome.clone(),
                     momento: checagem.criada_em.clone(),
+                    dono_id: monitor.dono_id,
                 },
+            )
+            .await;
+            // E-mail SÓ na transição (só entra aqui quando abriu um incidente
+            // novo). Destino: dono via JOIN; sem dono → ALERT_EMAIL. Falhas
+            // são engolidas dentro de email::enviar.
+            email::enviar(
+                env,
+                email::Alerta::Caiu {
+                    nome: &monitor.nome,
+                    url: &monitor.url,
+                    horario: &checagem.criada_em,
+                },
+                monitor.dono_email.as_deref(),
             )
             .await;
         }
@@ -398,18 +577,25 @@ impl Subscription {
 
 type PharusSchema = Schema<Query, Mutation, Subscription>;
 
-fn montar_schema(db: D1Database, env: Env) -> PharusSchema {
+fn montar_schema(db: D1Database, env: Env, usuario: Option<UsuarioLogado>) -> PharusSchema {
     Schema::build(Query, Mutation, Subscription)
         .data(db)
         .data(env)
+        .data(usuario)
         .finish()
 }
 
 async fn verificar_pendentes(db: &D1Database, env: &Env) {
     let out = SendWrapper::new(async move {
+        // Mesma query do original, com 2 acréscimos: `m.dono_id` (para o
+        // evento da subscription) e o LEFT JOIN que traz o e-mail do dono —
+        // sai da mesma leitura já necessária, sem consulta extra (o alerta
+        // de rows_read do D1 pedia isso). Monitores antigos (sem dono) chegam
+        // com dono_email NULL → ALERT_EMAIL no email::enviar.
         let stmt = db.prepare(
-            "SELECT m.id, m.nome, m.url, m.intervalo_segundos
+            "SELECT m.id, m.nome, m.url, m.intervalo_segundos, m.dono_id, u.email AS dono_email
              FROM monitores m
+             LEFT JOIN usuarios u ON u.id = m.dono_id
              WHERE NOT EXISTS (
                  SELECT 1 FROM checagens c
                  WHERE c.monitor_id = m.id
@@ -459,6 +645,9 @@ async fn limpar_antigas(db: &D1Database) {
 async fn fetch(mut req: Request, env: Env, _ctx: worker::Context) -> worker::Result<Response> {
     match (req.method(), req.path().as_str()) {
         (Method::Get, "/") => Response::from_html(pagina::PAGINA_HTML),
+        // Login GitHub OAuth (fora do /graphql — ver src/auth.rs)
+        (Method::Get, "/auth/github") => auth::iniciar(&req, &env),
+        (Method::Get, "/auth/github/callback") => auth::callback(&req, &env).await,
         (Method::Get, "/graphql") => {
             let fonte = GraphiQLSource::build()
                 .endpoint("/graphql")
@@ -473,8 +662,12 @@ async fn fetch(mut req: Request, env: Env, _ctx: worker::Context) -> worker::Res
         // Execução GraphQL — o original servia em POST /graphql
         (Method::Post, "/graphql") => {
             let db = env.d1("PHARUS")?;
+            // Header ANTES de req.json() consumir o corpo. Token inválido ou
+            // ausente vira None (o resolver responde UNAUTHENTICATED).
+            let cabecalho = req.headers().get("Authorization")?;
+            let usuario = usuario_do_token(&env, cabecalho.as_deref());
             let pedido: async_graphql::Request = req.json().await?;
-            let resposta = montar_schema(db, env).execute(pedido).await;
+            let resposta = montar_schema(db, env, usuario).execute(pedido).await;
             Response::from_json(&resposta)
         }
         _ => Response::error("Not Found", 404),
@@ -484,13 +677,20 @@ async fn fetch(mut req: Request, env: Env, _ctx: worker::Context) -> worker::Res
 #[durable_object]
 pub struct Eventos {
     state: State,
-    inscritos: RefCell<Vec<(WebSocket, String)>>,
+    /// Env do DO — de onde sai o JWT_SECRET para validar o connection_init.
+    env: Env,
+    /// WebSockets autenticados: (ws, id do usuário). Sem entrada = sem login.
+    conexoes: RefCell<Vec<(WebSocket, i32)>>,
+    /// Inscrições ativas: (ws, id da subscription, id do usuário).
+    inscritos: RefCell<Vec<(WebSocket, String, i32)>>,
 }
 
 impl DurableObject for Eventos {
-    fn new(state: State, _env: Env) -> Self {
+    fn new(state: State, env: Env) -> Self {
         Self {
             state,
+            env,
+            conexoes: RefCell::new(Vec::new()),
             inscritos: RefCell::new(Vec::new()),
         }
     }
@@ -539,37 +739,94 @@ impl DurableObject for Eventos {
 
         match tipo {
             "connection_init" => {
-                let _ = ws.send_with_str(r#"{"type":"connection_ack"}"#);
+                // Autenticação: o cliente manda o JWT no payload do
+                // connection_init (ex.: {"Authorization": "Bearer <token>"}).
+                // Token ausente/inválido → connection_error e a conexão fica
+                // sem direito a se inscrever.
+                let bruto = msg
+                    .get("payload")
+                    .and_then(|p| {
+                        p.get("Authorization")
+                            .or_else(|| p.get("authorization"))
+                            .or_else(|| p.get("token"))
+                    })
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let usuario = bruto
+                    .as_deref()
+                    .and_then(|s| {
+                        // Aceita "Bearer <token>" ou o token cru.
+                        Some(s.strip_prefix("Bearer ").unwrap_or(s))
+                    })
+                    .and_then(|token| usuario_do_token(&self.env, Some(token)));
+                match usuario {
+                    Some(u) => {
+                        // (re)autentica esta conexão
+                        self.conexoes
+                            .borrow_mut()
+                            .retain(|(w, _)| w != &ws);
+                        self.conexoes.borrow_mut().push((ws.clone(), u.id));
+                        let _ = ws.send_with_str(r#"{"type":"connection_ack"}"#);
+                    }
+                    None => {
+                        let erro = serde_json::json!({
+                            "type": "connection_error",
+                            "payload": {
+                                "message": "Não autenticado: envie o JWT no payload do connection_init"
+                            }
+                        });
+                        let _ = ws.send_with_str(erro.to_string());
+                    }
+                }
             }
             "ping" => {
                 let _ = ws.send_with_str(r#"{"type":"pong"}"#);
             }
             "subscribe" => {
                 let id = id.unwrap_or_default();
+                // Só quem passou no connection_init pode se inscrever.
+                let usuario_id = self
+                    .conexoes
+                    .borrow()
+                    .iter()
+                    .find(|(w, _)| *w == ws)
+                    .map(|(_, uid)| *uid);
                 let query = msg
                     .get("payload")
                     .and_then(|p| p.get("query"))
                     .and_then(|q| q.as_str())
                     .unwrap_or("");
-                if query.contains("incidenteMudou") {
-                    let mut inscritos = self.inscritos.borrow_mut();
-                    if !inscritos.iter().any(|(w, i)| *w == ws && *i == id) {
-                        inscritos.push((ws.clone(), id));
+                match usuario_id {
+                    None => {
+                        let erro = serde_json::json!({
+                            "type": "error",
+                            "id": id,
+                            "payload": [{ "message": "Não autenticado: envie o JWT no payload do connection_init" }]
+                        });
+                        let _ = ws.send_with_str(erro.to_string());
                     }
-                } else {
-                    let erro = serde_json::json!({
-                        "type": "error",
-                        "id": id,
-                        "payload": [{ "message": "Subscription não suportada (esperado incidenteMudou)" }]
-                    });
-                    let _ = ws.send_with_str(erro.to_string());
+                    Some(uid) => {
+                        if query.contains("incidenteMudou") {
+                            let mut inscritos = self.inscritos.borrow_mut();
+                            if !inscritos.iter().any(|(w, i, _)| *w == ws && *i == id) {
+                                inscritos.push((ws.clone(), id, uid));
+                            }
+                        } else {
+                            let erro = serde_json::json!({
+                                "type": "error",
+                                "id": id,
+                                "payload": [{ "message": "Subscription não suportada (esperado incidenteMudou)" }]
+                            });
+                            let _ = ws.send_with_str(erro.to_string());
+                        }
+                    }
                 }
             }
             "complete" => {
                 if let Some(id) = id {
                     self.inscritos
                         .borrow_mut()
-                        .retain(|(w, i)| !(w == &ws && i == &id));
+                        .retain(|(w, i, _)| !(w == &ws && i == &id));
                 }
             }
             _ => {}
@@ -584,7 +841,8 @@ impl DurableObject for Eventos {
         _reason: String,
         _was_clean: bool,
     ) -> worker::Result<()> {
-        self.inscritos.borrow_mut().retain(|(w, _)| w != &ws);
+        self.inscritos.borrow_mut().retain(|(w, _, _)| w != &ws);
+        self.conexoes.borrow_mut().retain(|(w, _)| w != &ws);
         Ok(())
     }
 }
@@ -592,11 +850,21 @@ impl DurableObject for Eventos {
 impl Eventos {
     fn transmitir(&self, evento: &EventoIncidente) {
         let inscritos = self.inscritos.borrow().clone();
-        for (ws, id) in inscritos {
+        // Payload sem o campo interno donoId (não existe no schema GraphQL).
+        let mut payload = serde_json::to_value(evento).unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("donoId");
+        }
+        for (ws, id, usuario_id) in inscritos {
+            // Só recebe quem é dono do monitor (dono_id None = monitor antigo
+            // sem dono → ninguém recebe via WS; o alerta dele é só por e-mail).
+            if evento.dono_id != Some(usuario_id) {
+                continue;
+            }
             let msg = serde_json::json!({
                 "type": "next",
                 "id": id,
-                "payload": { "data": { "incidenteMudou": evento } },
+                "payload": { "data": { "incidenteMudou": &payload } },
             });
             if let Err(e) = ws.send_with_str(msg.to_string()) {
                 console_log!("WS: erro ao transmitir: {}", e);
