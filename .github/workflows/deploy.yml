@@ -68,3 +68,10 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy
+          # Fixa a versão do wrangler: sem este input, a tag v3 da action
+          # instala wrangler 3.90.0 por padrão (DEFAULT_WRANGLER_VERSION dela)
+          # — e o esbuild do wrangler 3 não entende a sintaxe
+          # `import source ... from` que o worker-build 0.9 gera no
+          # build/index.js (erro "Expected from but found Z"). É a mesma
+          # versão testada localmente (npx wrangler --version).
+          wranglerVersion: "4.176.0"

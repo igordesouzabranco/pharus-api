@@ -29,3 +29,6 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: d1 migrations apply pharus --remote
+          # Mesmo motivo do deploy.yml: sem isto a action v3 usaria wrangler
+          # 3.90.0. Fixado na versão 4 testada local.
+          wranglerVersion: "4.176.0"
