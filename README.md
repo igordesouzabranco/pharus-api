@@ -128,7 +128,7 @@ npx wrangler dev --port 8787
 
 | Endereço | Para quê |
 |---|---|
-| `http://127.0.0.1:8787/` | Página inicial: documentação do schema, console de requisições e avisos ao vivo |
+| `http://127.0.0.1:8787/` | Página inicial: documentação do schema, console de requisições (queries, mutations **e subscriptions** via WebSocket) e avisos ao vivo |
 | `http://127.0.0.1:8787/graphql` | Playground (GraphiQL) e endpoint da API (POST) |
 | `http://127.0.0.1:8787/auth/github` | Login GitHub OAuth (redireciona e devolve o token) |
 | `ws://127.0.0.1:8787/ws` | WebSocket das subscriptions (`graphql-transport-ws`) |
@@ -407,7 +407,7 @@ subscription {
 }
 ```
 
-O campo `tipo` vem como `ABERTO` ou `FECHADO`. No GraphiQL basta rodar a subscription — ele usa o endpoint `/ws`. Fora do GraphiQL, conecte no `wss://.../ws` falando o protocolo [`graphql-transport-ws`](https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md) (`connection_init` → `connection_ack`, `subscribe` → `next`/`complete`).
+O campo `tipo` vem como `ABERTO` ou `FECHADO`. No GraphiQL basta rodar a subscription — ele usa o endpoint `/ws`. O **console da página inicial** também aceita `subscription`: ao enviar, ele não faz o POST (o HTTP recusa subscription), abre um WebSocket em `/ws` com o token do campo próprio, empilha os eventos `next` no painel (máx. 30) e o botão vira **Parar**. Fora do GraphiQL, conecte no `wss://.../ws` falando o protocolo [`graphql-transport-ws`](https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md) (`connection_init` → `connection_ack`, `subscribe` → `next`/`complete`).
 
 ### Outras operações
 

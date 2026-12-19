@@ -296,7 +296,10 @@ Authorization: Bearer SEU_TOKEN
     <p class="tag">Faça consultas reais a esta API. Cole o token de <a href="/auth/github"><code>/auth/github</code></a>
       para autenticar (ele fica só nesta aba, no <code>sessionStorage</code>). Sem token, as
       <span class="m mutation">mutations</span> e as queries privadas respondem <code>UNAUTHENTICATED</code> —
-      revise a query antes de enviar.</p>
+      revise a query antes de enviar. O console aceita também
+      <span class="m subscription">subscription</span>: como o POST não leva subscription, ao enviar ele
+      abre um WebSocket em <code>/ws</code> (exige token no campo acima), empilha os eventos no painel e o
+      botão vira <strong>Parar</strong>.</p>
 
     <form id="form-req">
       <label for="req-token" class="tag">Token (header Authorization)</label>
@@ -508,6 +511,13 @@ Authorization: Bearer SEU_TOKEN
       caixa.textContent = texto;
     }
 
+    // Endereço do WebSocket graphql-transport-ws — compartilhado entre o
+    // console (subscriptions) e a seção "Avisos em tempo real".
+    function wsEndereco() {
+      var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+      return proto + location.host + '/ws';
+    }
+
     // ---------- Selo de status: health check real via GraphQL ----------
     // `{ __typename }` é a query mais barata possível — só confirma que o
     // endpoint responde e que o schema está montado.
@@ -604,7 +614,7 @@ Authorization: Bearer SEU_TOKEN
           mostrarMensagem(msg, '', '');
           enviar();
         } else if (atalho.tipo === 'subscription') {
-          mostrarMensagem(msg, '', 'Subscription não roda por aqui: use o GraphiQL ou a seção "Avisos em tempo real".');
+          mostrarMensagem(msg, '', 'Subscription preenchida — clique em Enviar para abrir por WebSocket (precisa de token).');
         } else {
           mostrarMensagem(msg, '', 'Mutation preenchida — revise e clique em Enviar.');
           campoQuery.focus();
@@ -643,6 +653,25 @@ Authorization: Bearer SEU_TOKEN
 
     function enviar() {
       var consulta = campoQuery.value.trim();
+
+      // Subscription não vai no POST: o GraphQL-over-HTTP responde seco
+      // "Subscriptions are not supported on this transport." — o console
+      // detecta a palavra-chave e abre um WebSocket em /ws (ver subAbrir).
+      var ehSub = ehSubscription(consulta);
+
+      if (subAtiva) {
+        // O botão está como "Parar": clicar encerra a assinatura. Se o texto
+        // mudou para OUTRA subscription, é uma segunda assinatura — encerra a
+        // anterior e abre a nova no lugar (uma por vez).
+        if (ehSub && consulta !== subConsulta) { subAbrir(consulta); } else { subParar(); }
+        return;
+      }
+
+      if (ehSub) {
+        subAbrir(consulta);
+        return;
+      }
+
       if (!consulta) {
         mostrarMensagem(msg, 'err', 'Escreva uma query primeiro.');
         return;
@@ -693,6 +722,159 @@ Authorization: Bearer SEU_TOKEN
       enviar();
     });
 
+    // ---------- Subscription pelo console (via WebSocket) ----------
+    // O POST /graphql não aceita subscription (o servidor responde "Subscriptions
+    // are not supported on this transport."), então o console detecta a
+    // palavra-chave e abre um socket próprio em /ws, com o mesmo protocolo
+    // graphql-transport-ws da seção "Avisos em tempo real":
+    //   connection_init (token) -> connection_ack -> subscribe -> next
+    // Socket e estado são separados dos do "ao vivo" para as duas seções
+    // conviverem sem se atropelar.
+    var subWs = null;       // socket da assinatura do console
+    var subAtiva = false;   // há assinatura em andamento (botão = "Parar")
+    var subConsulta = '';   // query em execução (comparada para detectar troca)
+    var subMotivo = null;   // por que o socket está fechando (lido no onclose)
+    var subEventos = [];    // mensagens "next" — a mais nova fica no topo
+
+    // Detecta o início de uma subscription: pula espaços e comentários # antes
+    // da palavra-chave; o nome opcional da operação (`subscription MeuNome {`)
+    // vem depois dela, então testar o começo do texto já basta.
+    function ehSubscription(consulta) {
+      var semComentario = String(consulta).replace(/#[^\n]*/g, ' ');
+      return /^\s*subscription(?![A-Za-z0-9_])/.test(semComentario);
+    }
+
+    function subBotao(texto) { botaoEnviar.textContent = texto; }
+
+    function subStatus(rotulo, classe, tempo) {
+      pegar('resp-status').textContent = rotulo;
+      pegar('resp-status').className = 'm' + (classe ? ' ' + classe : '');
+      pegar('resp-tempo').textContent = tempo;
+    }
+
+    // Empilha um "next" no painel de resposta: usa textContent (não innerHTML),
+    // então o JSON sai escapado por construção; no máximo 30, a mais nova no topo.
+    function subEmpilhar(json) {
+      subEventos.unshift(json);
+      while (subEventos.length > 30) { subEventos.pop(); }
+      pegar('resp-corpo').textContent = subEventos.join('\n\n──────────\n\n');
+      pegar('btn-copiar-resp').hidden = false;
+    }
+
+    // Encerra a assinatura atual SEM tocar na UI — usado para fechar a anterior
+    // antes de abrir outra. Os handlers são desligados primeiro para o onclose
+    // do socket velho não sobrescrever a UI da assinatura nova.
+    function subDerrubar() {
+      subAtiva = false;
+      subMotivo = null;
+      if (!subWs) { return; }
+      var antigo = subWs;
+      subWs = null;
+      antigo.onopen = antigo.onmessage = antigo.onclose = antigo.onerror = null;
+      try { antigo.send(JSON.stringify({ type: 'complete', id: '1' })); } catch (e) { /* sem conexão */ }
+      try { antigo.close(); } catch (e) { /* já fechando */ }
+    }
+
+    // Botão "Parar": envia `complete` e fecha o socket; a UI volta no onclose.
+    function subParar() {
+      if (!subWs) { subAtiva = false; subBotao('Enviar'); return; }
+      subMotivo = 'parada';
+      try { subWs.send(JSON.stringify({ type: 'complete', id: '1' })); } catch (e) { /* sem conexão */ }
+      try { subWs.close(); } catch (e) { /* já fechando */ }
+    }
+
+    function subAbrir(consulta) {
+      var token = campoToken.value.trim();
+      if (!token) {
+        mostrarMensagem(msg, 'err', 'Subscriptions exigem token: cole o token acima');
+        campoToken.focus();
+        return;
+      }
+
+      subDerrubar(); // uma por vez: encerra a assinatura anterior, se houver
+
+      subConsulta = consulta;
+      subEventos = [];
+      subMotivo = null;
+      subAtiva = true;
+      subBotao('Parar');
+      mostrarMensagem(msg, '', '');
+      subStatus('conectando…', null, '');
+      pegar('resp-corpo').textContent = 'Abrindo WebSocket em /ws…';
+      pegar('btn-copiar-resp').hidden = true;
+
+      var socket = new WebSocket(wsEndereco(), 'graphql-transport-ws');
+      subWs = socket;
+
+      socket.onopen = function () {
+        // O token vai SÓ no payload do connection_init — nunca em URL, nunca
+        // em log (aqui não há console.log nenhum).
+        socket.send(JSON.stringify({
+          type: 'connection_init',
+          payload: { Authorization: 'Bearer ' + token }
+        }));
+      };
+
+      socket.onmessage = function (evento) {
+        if (subMotivo) { return; } // já está fechando: ignora mensagens tardias
+        var m;
+        try { m = JSON.parse(evento.data); } catch (e) { return; }
+
+        if (m.type === 'connection_ack') {
+          subStatus('WS aberto', 'ok', 'ouvindo…');
+          socket.send(JSON.stringify({
+            type: 'subscribe',
+            id: '1',
+            payload: { query: subConsulta }
+          }));
+          pegar('resp-corpo').textContent = 'Assinatura ativa — aguardando eventos…';
+          mostrarMensagem(msg, 'ok', 'Subscription aberta — os eventos novos empilham no topo do painel (máx. 30).');
+        } else if (m.type === 'next') {
+          var json;
+          try { json = JSON.stringify(m, null, 2); } catch (e) { json = String(evento.data); }
+          subEmpilhar(json);
+        } else if (m.type === 'connection_error') {
+          var recusa = (m.payload && m.payload.message) || 'token ausente ou inválido';
+          mostrarMensagem(msg, 'err', 'Subscription recusada: ' + recusa);
+          subMotivo = 'recusada';
+          try { socket.close(); } catch (e) { /* já fechando */ }
+        } else if (m.type === 'error') {
+          var falha = (m.payload && m.payload[0] && m.payload[0].message) || 'erro desconhecido';
+          mostrarMensagem(msg, 'err', 'Erro na subscription: ' + falha);
+          subMotivo = 'erro';
+          try { socket.close(); } catch (e) { /* já fechando */ }
+        } else if (m.type === 'complete') {
+          subMotivo = 'encerrada'; // o servidor encerrou a assinatura
+          try { socket.close(); } catch (e) { /* já fechando */ }
+        }
+      };
+
+      socket.onclose = function () {
+        var motivo = subMotivo;
+        if (subWs === socket) { subWs = null; }
+        subAtiva = false;
+        subMotivo = null;
+        subBotao('Enviar');
+        if (motivo === 'parada') {
+          subStatus('parada', '', '');
+          mostrarMensagem(msg, 'ok', 'Subscription finalizada (complete enviado e WebSocket fechado).');
+        } else if (motivo === 'recusada' || motivo === 'erro') {
+          // a mensagem específica já foi mostrada em connection_error/error
+          subStatus(motivo === 'recusada' ? 'recusada' : 'erro', 'err', '');
+        } else if (motivo === 'encerrada') {
+          subStatus('concluída', 'ok', '');
+          mostrarMensagem(msg, 'ok', 'Subscription encerrada pelo servidor.');
+        } else {
+          subStatus('WS fechado', 'err', '');
+          mostrarMensagem(msg, 'err', 'WebSocket da subscription encerrou de forma inesperada.');
+        }
+      };
+
+      socket.onerror = function () {
+        // onclose dispara em seguida e cuida da UI
+      };
+    }
+
     // ---------- Ao vivo: subscription via WebSocket ----------
     // Protocolo graphql-transport-ws (o DO fala à mão):
     //   connection_init -> connection_ack -> subscribe -> next (eventos)
@@ -724,8 +906,7 @@ Authorization: Bearer SEU_TOKEN
     }
 
     function wsConectar() {
-      var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-      ws = new WebSocket(proto + location.host + '/ws', 'graphql-transport-ws');
+      ws = new WebSocket(wsEndereco(), 'graphql-transport-ws');
       wsEstado('busy', 'conectando…', 'Desconectar');
 
       ws.onopen = function () {
