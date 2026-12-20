@@ -132,8 +132,11 @@ pub fn duracao_entre(inicio: &str, fim: &str) -> Option<String> {
 
 /// Por onde o alerta sai.
 enum Canal {
-    /// URL do webhook da automação + segredo opcional para o cabeçalho.
-    Webhook { url: String, segredo: Option<String> },
+    /// URL do webhook da automação + segredo opcional (vai no campo `segredo` do JSON).
+    Webhook {
+        url: String,
+        segredo: Option<String>,
+    },
     /// Chave da API do Resend.
     Resend { chave: String },
 }
