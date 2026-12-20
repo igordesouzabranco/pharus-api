@@ -1,16 +1,3 @@
-//! Alertas por e-mail dos incidentes, enviados pela API HTTP do Resend.
-//!
-//! SMTP (lettre) não roda em Workers/wasm — o runtime só expõe `fetch` —
-//! então o envio é um `POST https://api.resend.com/emails` com `worker::Fetch`.
-//! A montagem do e-mail (assunto e corpo HTML) fica em funções puras, sem
-//! `Env`/`Fetch`, para poder ser testada com `#[test]`.
-//!
-//! Configuração (ver README, seção "Alertas por e-mail"):
-//! - `RESEND_API_KEY` — secret (wrangler secret put / .dev.vars). Sem ela, o
-//!   envio é pulado sem erro.
-//! - `ALERT_EMAIL`    — destinatário (var no wrangler.toml / .dev.vars).
-//! - `ALERT_FROM`     — remetente (opcional; padrão `Pharus <onboarding@resend.dev>`).
-
 use worker::{Env, Fetch, Method, Request, RequestInit, console_error, console_log, wasm_bindgen};
 
 /// Um alerta a ser enviado. Só carrega dados puros (referências), nada de `Env`.
@@ -140,10 +127,26 @@ pub fn duracao_entre(inicio: &str, fim: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Envio — API HTTP do Resend
+// Envio — webhook (automação) ou API HTTP do Resend
 // ---------------------------------------------------------------------------
 
-/// Envia o alerta por e-mail. **Nunca propaga erro**: falha de rede, chave
+/// Por onde o alerta sai.
+enum Canal {
+    /// URL do webhook da automação + segredo opcional para o cabeçalho.
+    Webhook { url: String, segredo: Option<String> },
+    /// Chave da API do Resend.
+    Resend { chave: String },
+}
+
+/// Lê uma var/secret; vazia conta como ausente.
+fn ler(env: &Env, nome: &str) -> Option<String> {
+    env.var(nome)
+        .ok()
+        .map(|v| v.to_string())
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Envia o alerta por e-mail. **Nunca propaga erro**: falha de rede, URL/chave
 /// inválida ou recusa 4xx/5xx são registradas com `console_error!` e o vigia
 /// segue em frente.
 ///
@@ -152,51 +155,110 @@ pub fn duracao_entre(inicio: &str, fim: &str) -> Option<String> {
 /// antigos), cai no `ALERT_EMAIL` (fallback). Se nenhum dos dois estiver
 /// configurado, o envio é pulado com apenas um `console_log!`.
 pub async fn enviar(env: &Env, alerta: Alerta<'_>, dono_email: Option<&str>) {
-    let chave = match env.var("RESEND_API_KEY") {
-        Ok(v) if !v.to_string().trim().is_empty() => v.to_string(),
-        _ => {
-            console_log!("Alerta por e-mail pulado: RESEND_API_KEY não configurada");
-            return;
+    let canal = if let Some(url) = ler(env, "MAKE_WEBHOOK_URL") {
+        Canal::Webhook {
+            url,
+            segredo: ler(env, "WEBHOOK_SECRET"),
         }
+    } else if let Some(chave) = ler(env, "RESEND_API_KEY") {
+        Canal::Resend { chave }
+    } else {
+        console_log!(
+            "Alerta por e-mail pulado: nem MAKE_WEBHOOK_URL nem RESEND_API_KEY configuradas"
+        );
+        return;
     };
+
     let para = match dono_email {
         Some(e) if !e.trim().is_empty() => e.to_string(),
-        _ => match env.var("ALERT_EMAIL") {
-            Ok(v) if !v.to_string().trim().is_empty() => v.to_string(),
-            _ => {
+        _ => match ler(env, "ALERT_EMAIL") {
+            Some(v) => v,
+            None => {
                 console_log!("Alerta por e-mail pulado: ALERT_EMAIL não definido");
                 return;
             }
         },
     };
-    // Remetente opcional: sem ALERT_FROM, usa o remetente de teste do Resend
-    // (com ele o Resend só entrega no e-mail dono da conta).
-    let de = env
-        .var("ALERT_FROM")
-        .ok()
-        .map(|v| v.to_string())
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "Pharus <onboarding@resend.dev>".to_string());
 
     let assunto = alerta.assunto();
     let corpo = alerta.corpo();
 
-    match postar(&chave, &de, &para, &assunto, &corpo).await {
+    let resultado = match &canal {
+        Canal::Webhook { url, segredo } => {
+            postar_webhook(url, segredo.as_deref(), &para, &assunto, &corpo).await
+        }
+        Canal::Resend { chave } => {
+            // Remetente opcional: sem ALERT_FROM, usa o remetente de teste do
+            // Resend (com ele o Resend só entrega no e-mail dono da conta).
+            let de = ler(env, "ALERT_FROM")
+                .unwrap_or_else(|| "Pharus <onboarding@resend.dev>".to_string());
+            postar_resend(chave, &de, &para, &assunto, &corpo).await
+        }
+    };
+
+    match resultado {
         Ok((status, _)) if (200..300).contains(&status) => {
             console_log!("Alerta por e-mail enviado (HTTP {}): {}", status, assunto);
         }
         Ok((status, detalhe)) => {
-            // Chave inválida (401), remetente não verificado (403/422)...
-            console_error!("Resend recusou o alerta (HTTP {}): {}", status, detalhe);
+            // Webhook desligado/removido (4xx), chave inválida (401),
+            // remetente não verificado (403/422)...
+            console_error!("Envio do alerta recusado (HTTP {}): {}", status, detalhe);
         }
         // Falha de rede/DNS/timeout do próprio fetch.
         Err(e) => console_error!("Falha ao enviar alerta por e-mail: {}", e),
     }
 }
 
-/// POST para a API do Resend. Devolve o status HTTP e o corpo da resposta
-/// (útil para registrar o motivo de uma recusa 4xx/5xx).
-async fn postar(
+/// Corpo JSON do webhook (puro, testável): o que a automação recebe.
+pub fn corpo_webhook(para: &str, assunto: &str, html: &str) -> serde_json::Value {
+    serde_json::json!({
+        "para": para,
+        "assunto": assunto,
+        "html": html,
+    })
+}
+
+/// POST JSON genérico. Devolve o status HTTP e o corpo da resposta (útil para
+/// registrar o motivo de uma recusa 4xx/5xx).
+async fn postar_json(
+    url: &str,
+    cabecalhos: &[(&str, &str)],
+    corpo: &serde_json::Value,
+) -> worker::Result<(u16, String)> {
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&corpo.to_string())));
+    let mut req = Request::new_with_init(url, &init)?;
+    req.headers_mut()?.set("content-type", "application/json")?;
+    for (nome, valor) in cabecalhos {
+        req.headers_mut()?.set(nome, valor)?;
+    }
+    let mut resp = Fetch::Request(req).send().await?;
+    let status = resp.status_code();
+    let detalhe = resp.text().await.unwrap_or_default();
+    Ok((status, detalhe))
+}
+
+/// POST para o webhook da automação (Make). Se houver segredo, vai no
+/// cabeçalho `x-pharus-secret` para o cenário filtrar chamadas estranhas.
+async fn postar_webhook(
+    url: &str,
+    segredo: Option<&str>,
+    para: &str,
+    assunto: &str,
+    html: &str,
+) -> worker::Result<(u16, String)> {
+    let corpo = corpo_webhook(para, assunto, html);
+    let mut cabecalhos: Vec<(&str, &str)> = Vec::new();
+    if let Some(s) = segredo {
+        cabecalhos.push(("x-pharus-secret", s));
+    }
+    postar_json(url, &cabecalhos, &corpo).await
+}
+
+/// POST para a API do Resend.
+async fn postar_resend(
     chave: &str,
     de: &str,
     para: &str,
@@ -209,17 +271,13 @@ async fn postar(
         "subject": assunto,
         "html": html,
     });
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post)
-        .with_body(Some(wasm_bindgen::JsValue::from_str(&corpo.to_string())));
-    let mut req = Request::new_with_init("https://api.resend.com/emails", &init)?;
-    req.headers_mut()?.set("content-type", "application/json")?;
-    req.headers_mut()?
-        .set("authorization", &format!("Bearer {chave}"))?;
-    let mut resp = Fetch::Request(req).send().await?;
-    let status = resp.status_code();
-    let detalhe = resp.text().await.unwrap_or_default();
-    Ok((status, detalhe))
+    let auth = format!("Bearer {chave}");
+    postar_json(
+        "https://api.resend.com/emails",
+        &[("authorization", auth.as_str())],
+        &corpo,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -281,6 +339,14 @@ mod tests {
         );
         // Horário fora do formato datetime('now') não calcula.
         assert_eq!(duracao_entre("lixo", "2026-12-11 01:00:00"), None);
+    }
+
+    #[test]
+    fn corpo_do_webhook_tem_os_tres_campos() {
+        let v = corpo_webhook("dono@example.com", "🔴 Meu site caiu", "<p>oi</p>");
+        assert_eq!(v["para"], "dono@example.com");
+        assert_eq!(v["assunto"], "🔴 Meu site caiu");
+        assert_eq!(v["html"], "<p>oi</p>");
     }
 
     #[test]

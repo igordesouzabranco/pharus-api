@@ -77,7 +77,7 @@ Monitor ──< Incidente
 2. A cada 1 minuto o Cron Trigger procura monitores sem checagem recente (mais antiga que `intervalo_segundos - 15` segundos) e visita a URL deles, com limite de 10 segundos de espera.
 3. Cada visita vira uma checagem.
 4. Se falhou e não há incidente aberto, abre um. Se funcionou e há um aberto, fecha.
-5. Ao abrir ou fechar, o worker envia o evento ao Durable Object **Eventos**, que o transmite por WebSocket para todos os clientes inscritos na subscription, e dispara o **e-mail de alerta** (se `RESEND_API_KEY` estiver configurada — ver [Alertas por e-mail](#alertas-por-e-mail)).
+5. Ao abrir ou fechar, o worker envia o evento ao Durable Object **Eventos**, que o transmite por WebSocket para todos os clientes inscritos na subscription, e dispara o **e-mail de alerta** (se `MAKE_WEBHOOK_URL` ou `RESEND_API_KEY` estiver configurada — ver [Alertas por e-mail](#alertas-por-e-mail)).
 6. No fim de cada execução, o cron apaga as checagens com mais de **7 dias**.
 
 Observações:
@@ -202,19 +202,44 @@ Nenhum workflow imprime esses valores: a `wrangler-action` os repassa por variá
 
 ## Alertas por e-mail
 
-Quando um incidente é **aberto** (site caiu) ou **fechado** (site voltou), o Pharus envia um e-mail — e **só nessas transições**, nunca a cada checagem. O envio usa a API HTTP do [Resend](https://resend.com) (`POST https://api.resend.com/emails` com `worker::Fetch`), porque SMTP/lettre não funciona em Workers/wasm.
+Quando um incidente é **aberto** (site caiu) ou **fechado** (site voltou), o Pharus envia um e-mail — e **só nessas transições**, nunca a cada checagem. O envio é sempre uma chamada HTTP (`worker::Fetch`), porque SMTP/lettre não funciona em Workers/wasm. Há dois caminhos, escolhidos pela configuração:
+
+- **Webhook de automação (ex.: Make)** — usado se `MAKE_WEBHOOK_URL` existir. Funciona com Gmail e **não precisa de domínio próprio** (ver [Opção A](#opção-a-webhook-de-automação-make-sem-domínio)).
+- **Resend** — usado se não houver webhook e `RESEND_API_KEY` existir. Precisa de domínio verificado para entregar a qualquer destinatário (ver [Opção B](#opção-b-resend)).
 
 - 🔴 `{nome} caiu` — corpo com nome, URL e horário da queda.
 - 🟢 `{nome} voltou` — corpo com nome, URL, horário e **duração da queda**.
 
-### 1. Criar a conta e a chave
+### Opção A: webhook de automação (Make, sem domínio)
+
+O Worker faz um `POST` JSON `{ "para", "assunto", "html" }` para a URL do webhook; a automação manda o e-mail pela conta de quem a configurou (por exemplo, o seu Gmail).
+
+1. No [Make](https://www.make.com), crie um cenário: **Webhooks → Custom webhook** (copie a URL) → **Gmail → Send an email** (To = `para`, Subject = `assunto`, Content = `html`, tipo HTML).
+2. Faça uma chamada de teste para o Make aprender a estrutura:
+   ```bash
+   curl -X POST "URL_DO_WEBHOOK" -H "content-type: application/json" -H "x-pharus-secret: SEU_SEGREDO" \
+     -d '{"para":"voce@example.com","assunto":"teste","html":"<p>oi</p>"}'
+   ```
+3. Entre os dois módulos, adicione um filtro: o cabeçalho `x-pharus-secret` deve ser igual ao seu segredo (ative **Get request headers** no webhook se preciso). Sem isso, qualquer pessoa com a URL consegue disparar e-mails pela sua conta.
+4. Configure os secrets e publique:
+   ```bash
+   npx wrangler secret put MAKE_WEBHOOK_URL
+   npx wrangler secret put WEBHOOK_SECRET   # opcional, mas recomendado
+   npx wrangler deploy
+   ```
+
+Atenção: os e-mails saem da conta Gmail conectada ao Make, e o plano grátis do Make tem limite mensal de operações.
+
+### Opção B: Resend
+
+#### 1. Criar a conta e a chave
 
 1. Crie uma conta em [resend.com](https://resend.com) (plano gratuito: 3.000 e-mails/mês, 100/dia).
 2. **Testar sem domínio próprio:** use o remetente de teste `Pharus <onboarding@resend.dev>` — mas atenção, com ele o Resend **só entrega para o e-mail dono da conta** (coloque o seu e-mail de cadastro em `ALERT_EMAIL`).
 3. **Enviar para qualquer endereço:** em *Domains → Add Domain*, adicione um domínio seu, siga as instruções de DNS (SPF/DKIM) e use um remetente `Algo@seudominio.com` em `ALERT_FROM`.
 4. Gere a chave em *API Keys → Create Key* e copie o valor (começa com `re_`).
 
-### 2. Configurar (produção)
+#### 2. Configurar (produção)
 
 ```bash
 # a chave é um SECRET: nunca vai para o repositório
@@ -231,7 +256,7 @@ ALERT_FROM = "Pharus <onboarding@resend.dev>"
 
 Depois publique de novo: `npx wrangler deploy`.
 
-### 3. Configurar (desenvolvimento local)
+#### 3. Configurar (desenvolvimento local)
 
 ```bash
 cp .dev.vars.example .dev.vars   # .dev.vars está no .gitignore — não vai para o repo
@@ -241,8 +266,9 @@ npx wrangler dev --port 8787     # reinicie se já estiver rodando (o wrangler l
 
 ### Comportamento
 
-- **Sem `RESEND_API_KEY` (ou vazia):** o envio é pulado sem erro — aparece `Alerta por e-mail pulado: RESEND_API_KEY não configurada` no log do `wrangler dev`.
-- **Falha no envio** (rede, chave inválida, recusa 4xx/5xx do Resend): o erro é registrado com `console_error!` e o vigia segue em frente — o e-mail nunca derruba uma checagem.
+- **Sem `MAKE_WEBHOOK_URL` e sem `RESEND_API_KEY` (ou vazias):** o envio é pulado sem erro — aparece `Alerta por e-mail pulado: nem MAKE_WEBHOOK_URL nem RESEND_API_KEY configuradas` no log do `wrangler dev`.
+- **Os dois configurados:** o webhook tem prioridade.
+- **Falha no envio** (rede, chave inválida, recusa 4xx/5xx do webhook ou do Resend): o erro é registrado com `console_error!` e o vigia segue em frente — o e-mail nunca derruba uma checagem.
 - **Só transição:** enquanto o incidente continua aberto (ou o site continua de pé), nenhuma checagem nova envia e-mail.
 - O código está em `src/email.rs`; a montagem de assunto/corpo são funções puras (sem `Env`/`Fetch`) cobertas por `cargo test`.
 

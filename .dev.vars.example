@@ -3,10 +3,19 @@
 #
 #   cp .dev.vars.example .dev.vars
 #
+# Alertas por e-mail — escolha UM caminho (se os dois existirem, o webhook vence):
+#
+# A) Webhook de automação (Make; funciona com Gmail, sem domínio):
+# MAKE_WEBHOOK_URL: URL do "Custom webhook" do cenário no Make.
+# WEBHOOK_SECRET:   segredo opcional, enviado no cabeçalho x-pharus-secret.
+#
+# B) Resend:
 # RESEND_API_KEY: gere em https://resend.com/api-keys (API Keys → Create Key).
-# ALERT_EMAIL:    para onde os alertas são enviados (fallback: monitores sem dono).
-# ALERT_FROM:     remetente; o de teste do Resend só entrega no dono da conta.
-RESEND_API_KEY=re_sua_chave_aqui
+# ALERT_EMAIL:    (A e B) para onde os alertas são enviados (fallback: monitores sem dono).
+# ALERT_FROM:     (só B) remetente; o de teste do Resend só entrega no dono da conta.
+MAKE_WEBHOOK_URL=https://hook.make.com/seu_webhook_aqui
+WEBHOOK_SECRET=um_segredo_qualquer
+# RESEND_API_KEY=re_sua_chave_aqui
 ALERT_EMAIL=voce@example.com
 ALERT_FROM=Pharus <onboarding@resend.dev>
 
