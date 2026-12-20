@@ -212,15 +212,15 @@ Quando um incidente é **aberto** (site caiu) ou **fechado** (site voltou), o Ph
 
 ### Opção A: webhook de automação (Make, sem domínio)
 
-O Worker faz um `POST` JSON `{ "para", "assunto", "html" }` para a URL do webhook; a automação manda o e-mail pela conta de quem a configurou (por exemplo, o seu Gmail).
+O Worker faz um `POST` JSON `{ "para", "assunto", "html", "segredo" }` para a URL do webhook; a automação manda o e-mail pela conta de quem a configurou (por exemplo, o seu Gmail).
 
 1. No [Make](https://www.make.com), crie um cenário: **Webhooks → Custom webhook** (copie a URL) → **Gmail → Send an email** (To = `para`, Subject = `assunto`, Content = `html`, tipo HTML).
 2. Faça uma chamada de teste para o Make aprender a estrutura:
    ```bash
-   curl -X POST "URL_DO_WEBHOOK" -H "content-type: application/json" -H "x-pharus-secret: SEU_SEGREDO" \
-     -d '{"para":"voce@example.com","assunto":"teste","html":"<p>oi</p>"}'
+   curl -X POST "URL_DO_WEBHOOK" -H "content-type: application/json" \
+     -d '{"para":"voce@example.com","assunto":"teste","html":"<p>oi</p>","segredo":"SEU_SEGREDO"}'
    ```
-3. Entre os dois módulos, adicione um filtro: o cabeçalho `x-pharus-secret` deve ser igual ao seu segredo (ative **Get request headers** no webhook se preciso). Sem isso, qualquer pessoa com a URL consegue disparar e-mails pela sua conta.
+3. Entre os dois módulos, adicione um filtro: o campo `segredo` deve ser igual (*Equal to*) ao seu segredo. Sem isso, qualquer pessoa com a URL consegue disparar e-mails pela sua conta.
 4. Configure os secrets e publique:
    ```bash
    npx wrangler secret put MAKE_WEBHOOK_URL

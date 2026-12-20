@@ -210,13 +210,23 @@ pub async fn enviar(env: &Env, alerta: Alerta<'_>, dono_email: Option<&str>) {
     }
 }
 
-/// Corpo JSON do webhook (puro, testável): o que a automação recebe.
-pub fn corpo_webhook(para: &str, assunto: &str, html: &str) -> serde_json::Value {
-    serde_json::json!({
+/// Corpo JSON do webhook (puro, testável): o que a automação recebe. O campo
+/// `segredo` só entra se `WEBHOOK_SECRET` estiver configurado.
+pub fn corpo_webhook(
+    para: &str,
+    assunto: &str,
+    html: &str,
+    segredo: Option<&str>,
+) -> serde_json::Value {
+    let mut corpo = serde_json::json!({
         "para": para,
         "assunto": assunto,
         "html": html,
-    })
+    });
+    if let Some(s) = segredo {
+        corpo["segredo"] = serde_json::Value::String(s.to_string());
+    }
+    corpo
 }
 
 /// POST JSON genérico. Devolve o status HTTP e o corpo da resposta (útil para
@@ -240,8 +250,8 @@ async fn postar_json(
     Ok((status, detalhe))
 }
 
-/// POST para o webhook da automação (Make). Se houver segredo, vai no
-/// cabeçalho `x-pharus-secret` para o cenário filtrar chamadas estranhas.
+/// POST para o webhook da automação (Make). Se houver segredo, vai no campo
+/// `segredo` do JSON para o cenário filtrar chamadas estranhas.
 async fn postar_webhook(
     url: &str,
     segredo: Option<&str>,
@@ -249,12 +259,8 @@ async fn postar_webhook(
     assunto: &str,
     html: &str,
 ) -> worker::Result<(u16, String)> {
-    let corpo = corpo_webhook(para, assunto, html);
-    let mut cabecalhos: Vec<(&str, &str)> = Vec::new();
-    if let Some(s) = segredo {
-        cabecalhos.push(("x-pharus-secret", s));
-    }
-    postar_json(url, &cabecalhos, &corpo).await
+    let corpo = corpo_webhook(para, assunto, html, segredo);
+    postar_json(url, &[], &corpo).await
 }
 
 /// POST para a API do Resend.
@@ -342,11 +348,15 @@ mod tests {
     }
 
     #[test]
-    fn corpo_do_webhook_tem_os_tres_campos() {
-        let v = corpo_webhook("dono@example.com", "🔴 Meu site caiu", "<p>oi</p>");
+    fn corpo_do_webhook_tem_os_campos_e_o_segredo_opcional() {
+        let v = corpo_webhook("dono@example.com", "🔴 Meu site caiu", "<p>oi</p>", None);
         assert_eq!(v["para"], "dono@example.com");
         assert_eq!(v["assunto"], "🔴 Meu site caiu");
         assert_eq!(v["html"], "<p>oi</p>");
+        assert!(v.get("segredo").is_none());
+
+        let v = corpo_webhook("a@b.c", "x", "y", Some("abc123"));
+        assert_eq!(v["segredo"], "abc123");
     }
 
     #[test]
